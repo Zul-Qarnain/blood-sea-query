@@ -72,6 +72,9 @@ pub fn main() {
         .and_where(sea_query.col("status").eq(sea_query.text_value("cancelled")))
         .and_where(sea_query.col("total").lt(sea_query.int_value(1)))
     print_built("delete cancelled empty orders (SQLite)", try cleanup.build(.Sqlite))
+
+    // Exercise the rest of the public API (see api_tour).
+    api_tour()
 }
 
 fn print_built(label: str, built: Result<sea_query.Built, sea_query.Error>) {
@@ -221,6 +224,13 @@ fn api_tour() {
         .limit(10)
         .returning_col("id")
     show("api tour delete", try pruned.to_string(.Postgres))
+
+    let excluded = sea_query.select().column("id").from("products")
+        .cond_where(sea_query.Cond.any()
+            .add(sea_query.col("cat").eq(sea_query.text_value("meat")))
+            .add(sea_query.col("cat").eq(sea_query.text_value("dairy")))
+            .not())
+    show("api tour negated condition", try excluded.to_string(.Postgres))
 }
 
 fn show(label: str, sql: Result<str, sea_query.Error>) {

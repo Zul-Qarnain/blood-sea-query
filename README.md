@@ -20,7 +20,7 @@ your driver of choice.
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-sea-query@v0.1.0 --name sea_query
+blood pkg add github:Zul-Qarnain/blood-sea-query@v0.1.1 --name sea_query
 blood pkg lock
 ```
 
@@ -110,7 +110,10 @@ Builders: `sea_query.select()`, `insert()`, `update()`,
   `char_length`, `coalesce`, `func` (custom name),
   `if_null`, `cast_as`, `case_when`, `case_else`.
 - **Conditions**: `Cond.all()` / `Cond.any()` with `add`,
-  `add_cond`, `not` — nested AND/OR groups.
+  `add_cond`, `not` — nested AND/OR groups. A negated
+  multi-item group renders `NOT (a OR b)`; AND-ing another
+  condition onto a negated or OR group wraps it instead of
+  changing its meaning.
 - **Values**: `Value` is `Null`, `Bool(bool)`, `Int(i64)`,
   `UInt(u64)`, `Float(f64)`, `Text(str)`, `Bytes(Vec<u8>)`,
   `Json(str)`, with helpers `null()`, `bool_value`,
@@ -177,7 +180,8 @@ blood run sea_query.examples.shop_queries.main
 ```
 
 Pinned to Blood 0.0.26, `caps: []`. See CONTRIBUTING.md —
-please star the repository before opening a PR.
+contributions are welcome; starring the repository is
+appreciated but not required.
 
 ## Attribution
 

@@ -1,7 +1,6 @@
 # Blood build artifacts
 /target/
 *.blood-cache/
-package.lock
 
 # Editor and OS noise
 .DS_Store

@@ -731,3 +731,78 @@ test "placeholder numbering across subquery and limit" {
         sea_query.Value.UInt(10),
     ]
 }
+
+test "negated condition groups are parenthesized" {
+    let negated_any = sea_query.select()
+        .column("id")
+        .from("t")
+        .cond_where(sea_query.Cond.any()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .add(sea_query.col("b").eq(sea_query.int_value(2)))
+            .not())
+    assert pg(negated_any)?
+        == "SELECT \"id\" FROM \"t\" WHERE NOT (\"a\" = 1 OR \"b\" = 2)"
+    let negated_all = sea_query.select()
+        .column("id")
+        .from("t")
+        .cond_where(sea_query.Cond.all()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .add(sea_query.col("b").eq(sea_query.int_value(2)))
+            .not())
+    assert pg(negated_all)?
+        == "SELECT \"id\" FROM \"t\" WHERE NOT (\"a\" = 1 AND \"b\" = 2)"
+    // One item needs no parentheses.
+    let negated_one = sea_query.select()
+        .column("id")
+        .from("t")
+        .cond_where(sea_query.Cond.all()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .not())
+    assert pg(negated_one)?
+        == "SELECT \"id\" FROM \"t\" WHERE NOT \"a\" = 1"
+    // Double negation cancels.
+    let double = sea_query.select()
+        .column("id")
+        .from("t")
+        .cond_where(sea_query.Cond.any()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .add(sea_query.col("b").eq(sea_query.int_value(2)))
+            .not()
+            .not())
+    assert pg(double)?
+        == "SELECT \"id\" FROM \"t\" WHERE \"a\" = 1 OR \"b\" = 2"
+    // AND-ing onto a negated group wraps it; the new
+    // condition stays outside the negation.
+    let extended = sea_query.select()
+        .column("id")
+        .from("t")
+        .cond_where(sea_query.Cond.any()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .add(sea_query.col("b").eq(sea_query.int_value(2)))
+            .not())
+        .and_where(sea_query.col("c").eq(sea_query.int_value(3)))
+    assert pg(extended)?
+        == "SELECT \"id\" FROM \"t\" WHERE NOT (\"a\" = 1 OR \"b\" = 2) AND \"c\" = 3"
+    let built = extended.build(.Postgres)?
+    assert built.sql
+        == "SELECT \"id\" FROM \"t\" WHERE NOT (\"a\" = $1 OR \"b\" = $2) AND \"c\" = $3"
+    assert built.values == [
+        sea_query.Value.Int(1),
+        sea_query.Value.Int(2),
+        sea_query.Value.Int(3),
+    ]
+}
+
+test "float literals match rust display" {
+    // Rust f64 Display: no exponent form, -0.0 keeps its sign.
+    let q = sea_query.select()
+        .expr(sea_query.value(sea_query.float_value(-0.0)))
+        .expr(sea_query.value(sea_query.float_value(1.0e21)))
+        .expr(sea_query.value(sea_query.float_value(1.0e-7)))
+        .expr(sea_query.value(sea_query.float_value(1.5e20)))
+        .expr(sea_query.value(sea_query.float_value(-2.5e-8)))
+    assert pg(q)?
+        == "SELECT -0, 1000000000000000000000, 0.0000001, 150000000000000000000, -0.000000025"
+    assert my(q)? == pg(q)?
+    assert sq(q)? == pg(q)?
+}

@@ -4,13 +4,11 @@ Thanks for helping grow the Blood ecosystem. This package
 is pilot #8 of the Rust to Blood series: faithful Blood
 ports of well-known Rust crates, one at a time.
 
-## Star first
+## Stars welcome
 
-Please **star this repository before opening a pull
-request**. The star gate blocks merging PRs from accounts
-that have not starred — your PR will sit unmergeable until
-you do. Starring is also how this series measures which
-ports the community actually wants.
+Starring the repository is appreciated — it is how this
+series measures which ports the community actually wants —
+but it is not required to open or merge a pull request.
 
 ## Ground rules
 
@@ -37,6 +35,8 @@ ports the community actually wants.
 ## Before pushing
 
 ```
+blood pkg lock   # `pkg fetch` needs a lockfile, even with no deps
+blood pkg fetch
 blood check
 blood lint
 blood test

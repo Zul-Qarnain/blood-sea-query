@@ -406,7 +406,8 @@ pub fn text(v: str) -> Expr {
     .Value(.Text(v.clone()))
 }
 
-/// `EXISTS (SELECT ...)`, mirroring Rust `Expr::exists`.
+/// `EXISTS(SELECT ...)`, mirroring Rust `Expr::exists`
+/// (no space after EXISTS, exactly like Rust).
 pub fn exists(query: Select) -> Expr {
     .Exists(query.clone())
 }
@@ -740,9 +741,11 @@ pub fn Cond.add_cond(move c: Cond, other: Cond) -> Cond {
     c
 }
 
-/// Negate the group: `NOT ...`.
+/// Negate the group: `NOT (...)` for several items,
+/// `NOT item` for one. Calling it again removes the
+/// negation (double negation).
 pub fn Cond.not(move c: Cond) -> Cond {
-    c.negated = true
+    c.negated = !c.negated
     c
 }
 
@@ -777,9 +780,11 @@ fn table_ref(name: str) -> TableRef {
 fn add_where(existing: Option<Cond>, e: Expr) -> Option<Cond> {
     match existing {
         .Some(c) => {
-            if c.any && !c.negated {
-                // AND-ing onto an OR group wraps it, so the
-                // written meaning survives.
+            if c.any || c.negated {
+                // AND-ing onto an OR group or a negated group
+                // wraps it, so the written meaning survives:
+                // appending inside would turn
+                // `NOT (a) AND b` into `NOT (a AND b)`.
                 .Some(Cond.all().add_cond(c).add(e))
             } else {
                 let out = c.clone()
@@ -1321,12 +1326,81 @@ fn write_parts(mut w: Writer, parts: Vec<str>) {
     }
 }
 
+fn expand_exponent(s: str) -> str {
+    // Blood prints large/small floats in exponent form
+    // ("1e21", "1e-7"); Rust f64 Display never does
+    // ("1000000000000000000000", "0.0000001"). Expand the
+    // exponent form so inline SQL matches Rust exactly.
+    let e_pos: i64 = -1
+    let chars: Vec<u64> = []
+    for c in s.chars() {
+        chars.push(c.to_u64())
+    }
+    for i in 0..chars.len() {
+        if chars[i] == 101 {
+            e_pos = i.to_i64()
+        }
+    }
+    if e_pos < 0 {
+        return s.clone()
+    }
+    let mantissa = s[0..e_pos.to_u64()].clone()
+    let exponent_text = s[e_pos.to_u64() + 1..s.len()].clone()
+    let exponent: i64 = 0
+    let exp_negative = false
+    for c in exponent_text.chars() {
+        if c.to_u64() == 45 {
+            exp_negative = true
+        } else if c.to_u64() >= 48 && c.to_u64() <= 57 {
+            exponent = exponent * 10 + (c.to_u64() - 48).to_i64()
+        }
+    }
+    if exp_negative {
+        exponent = -exponent
+    }
+    let negative = mantissa.len() > 0 && mantissa[0..1] == "-"
+    let digits = mantissa.replace("-", "").replace(".", "")
+    let int_digits: i64 = 0
+    let seen_dot = false
+    for c in mantissa.chars() {
+        if c.to_u64() == 46 {
+            seen_dot = true
+        } else if !seen_dot && c.to_u64() >= 48 && c.to_u64() <= 57 {
+            int_digits = int_digits + 1
+        }
+    }
+    // Position of the decimal point within `digits`.
+    let point = int_digits + exponent
+    let out = if negative { "-" } else { "" }
+    if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() {
+            out.push("0")
+        }
+        out.push(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push(digits)
+        for _ in 0..(point.to_u64() - digits.len()) {
+            out.push("0")
+        }
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..digits.len()])
+    }
+    out
+}
+
 fn float_text(f: f64) -> str {
-    // Rust f64 Display: 2.0 prints "2", 1.5 prints "1.5".
-    if f == f.trunc() && f < 9007199254740992.0 && f > -9007199254740992.0 {
+    // Rust f64 Display: 2.0 prints "2", -0.0 prints "-0",
+    // 1.5 prints "1.5", and exponent form is never used.
+    // NaN/inf print as "NaN"/"inf"/"-inf" in both.
+    if f == 0.0 {
+        if "${f}" == "-0.0" { "-0" } else { "0" }
+    } else if f == f.trunc() && f < 9007199254740992.0 && f > -9007199254740992.0 {
         "${f.to_i64()}"
     } else {
-        "${f}"
+        expand_exponent("${f}")
     }
 }
 
@@ -1615,8 +1689,12 @@ fn write_expr(mut w: Writer, e: Expr) fails { Error } {
 }
 
 fn write_cond(mut w: Writer, c: Cond) fails { Error } {
+    // A negated group must parenthesize several items:
+    // `NOT (a OR b)`, never `NOT a OR b` (which SQL reads
+    // as `(NOT a) OR b`).
+    let negate_paren = c.negated && c.items.len() > 1
     if c.negated {
-        w.write("NOT ")
+        w.write(if negate_paren { "NOT (" } else { "NOT " })
     }
     for i in 0..c.items.len() {
         if i > 0 {
@@ -1639,12 +1717,20 @@ fn write_cond(mut w: Writer, c: Cond) fails { Error } {
                 if paren { w.write(")") }
             },
             .Nested(inner) => {
-                let paren = inner.any != c.any && inner.items.len() > 1
+                // A negated multi-item group parenthesizes
+                // itself; do not wrap it a second time.
+                let self_paren = inner.negated && inner.items.len() > 1
+                let paren = !self_paren
+                    && inner.any != c.any
+                    && inner.items.len() > 1
                 if paren { w.write("(") }
                 write_cond(mut w, inner)?
                 if paren { w.write(")") }
             },
         }
+    }
+    if negate_paren {
+        w.write(")")
     }
 }
 

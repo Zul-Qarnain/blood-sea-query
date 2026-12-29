@@ -1,7 +1,7 @@
 /// Dynamic SQL query builder for Blood: build SELECT, INSERT, UPDATE and DELETE statements with bound values for Postgres, MySQL and SQLite, ported from the Rust sea-query crate. Pure Blood, no capabilities, no database connection.
 Package {
     name: "sea_query"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     toolchain: "0.0.26"
 }
