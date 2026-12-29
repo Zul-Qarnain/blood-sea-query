@@ -17,6 +17,22 @@ them. It is pure string building: `caps: []`, no database
 connection, no I/O. Hand `Built.sql` and `Built.values` to
 your driver of choice.
 
+## Install
+
+```sh
+blood pkg add github:Zul-Qarnain/blood-sea-query@v0.1.0 --name sea_query
+blood pkg lock
+```
+
+Or from the [blood.supply registry](https://blood.supply/registry/#/zul-qarnain/sea_query):
+
+```sh
+blood pkg add zul-qarnain/sea_query
+blood pkg lock
+```
+
+No caps or grants lines are needed: this package asks for nothing.
+
 ## Usage
 
 ```blood
