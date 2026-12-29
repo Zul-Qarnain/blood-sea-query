@@ -1,0 +1,235 @@
+namespace sea_query.examples.shop_queries
+
+/// Build shop queries (products/orders, all fake data) for
+/// Postgres and SQLite and print the SQL plus bound values.
+/// This package declares `caps: []`, so the example prints
+/// with `dbg` instead of stdio.
+/// Run: blood run sea_query.examples.shop_queries.main
+pub fn main() {
+    let search = sea_query.select()
+        .columns(["id", "name", "price"])
+        .from("products")
+        .and_where(sea_query.col("category").eq(sea_query.text_value("fruit")))
+        .and_where(sea_query.col("price").lte(sea_query.int_value(500)))
+        .order_by("price", .Asc)
+        .limit(20)
+    print_built("search products (Postgres)", try search.build(.Postgres))
+    print_built("search products (SQLite)", try search.build(.Sqlite))
+
+    let orders = sea_query.select()
+        .column2("orders", "id")
+        .column2("customers", "name")
+        .expr_as(sea_query.count(sea_query.col2("items", "id")), "item_count")
+        .from("orders")
+        .left_join(
+            "customers",
+            sea_query.col2("orders", "customer_id")
+                .equals(sea_query.col2("customers", "id")),
+        )
+        .inner_join(
+            "items",
+            sea_query.col2("orders", "id").equals(sea_query.col2("items", "order_id")),
+        )
+        .and_where(sea_query.col2("orders", "status").eq(sea_query.text_value("paid")))
+        .group_by_expr(sea_query.col2("orders", "id"))
+        .group_by_expr(sea_query.col2("customers", "name"))
+        .order_by("id", .Desc)
+        .limit(10)
+    print_built("paid orders with item counts (Postgres)", try orders.build(.Postgres))
+    print_built("paid orders with item counts (SQLite)", try orders.build(.Sqlite))
+
+    let upsert = try {
+        sea_query.insert()
+            .into_table("products")
+            .columns(["sku", "name", "price"])
+            .values([
+                sea_query.text("SKU-001"),
+                sea_query.text("Mango (fake)"),
+                sea_query.int(250),
+            ])?
+            .on_conflict(sea_query.OnConflict.column("sku")
+                .update_columns(["name", "price"]))
+            .returning_col("id")
+    } catch {
+        e => {
+            let _ = dbg("insert build failed: ${e}")
+            sea_query.insert()
+        }
+    }
+    print_built("upsert product (Postgres)", try upsert.build(.Postgres))
+    print_built("upsert product (SQLite)", try upsert.build(.Sqlite))
+
+    let restock = sea_query.update()
+        .table("products")
+        .value("stock", sea_query.col("stock").add_int(50))
+        .and_where(sea_query.col("sku").eq(sea_query.text_value("SKU-001")))
+        .returning_col("stock")
+    print_built("restock (Postgres)", try restock.build(.Postgres))
+    print_built("restock (SQLite)", try restock.build(.Sqlite))
+
+    let cleanup = sea_query.delete()
+        .from_table("orders")
+        .and_where(sea_query.col("status").eq(sea_query.text_value("cancelled")))
+        .and_where(sea_query.col("total").lt(sea_query.int_value(1)))
+    print_built("delete cancelled empty orders (SQLite)", try cleanup.build(.Sqlite))
+}
+
+fn print_built(label: str, built: Result<sea_query.Built, sea_query.Error>) {
+    match built {
+        .Ok(b) => {
+            let _ = dbg("${label}: ${b.sql}")
+            for i in 0..b.values.len() {
+                let _ = dbg("  value ${i + 1}: ${b.values[i]}")
+            }
+        },
+        .Err(e) => {
+            let _ = dbg("${label}: failed: ${e}")
+        },
+    }
+}
+
+/// Exercise the rest of the public API so every export is
+/// wired into a runnable program (also serves as a tour).
+fn api_tour() {
+    let base = sea_query.select().column("id").asterisk()
+        .expr(sea_query.asterisk())
+        .expr(sea_query.count_distinct(sea_query.col("cat")))
+        .expr(sea_query.lower(sea_query.col("name")))
+        .expr(sea_query.upper(sea_query.col("name")))
+        .expr(sea_query.char_length(sea_query.col("name")))
+        .expr(sea_query.func("ABS", [sea_query.col("delta")]))
+        .expr(sea_query.col("price").max())
+        .expr(sea_query.col("price").min())
+        .expr(sea_query.col("price").sum())
+        .expr(sea_query.col("price").avg())
+        .expr(sea_query.col("nick").if_null(sea_query.text_value("anon")))
+        .expr(sea_query.col("price").cast_as("TEXT"))
+        .expr(sea_query.case(
+                sea_query.Cond.all().add(sea_query.col("stock").gt(sea_query.int_value(0))), sea_query.text("in"))
+            .case_when(sea_query.Cond.all().add(sea_query.col("stock").eq(sea_query.int_value(0))), sea_query.text("low"))
+            .case_else(sea_query.text("out")))
+        .expr(sea_query.value(sea_query.null()))
+        .expr(sea_query.value(sea_query.bool_value(true)))
+        .expr(sea_query.value(sea_query.float_value(1.5)))
+        .expr(sea_query.value(sea_query.bytes_value([1, 2])))
+        .from_schema("shop", "products")
+        .distinct()
+        .cond_where(sea_query.Cond.any()
+            .add(sea_query.col("price").between(sea_query.int_value(10), sea_query.int_value(99)))
+            .add(sea_query.col("price").not_between(sea_query.int_value(200), sea_query.int_value(300)))
+            .add(sea_query.col("name").like(sea_query.text_value("a%")))
+            .add(sea_query.col("name").not_like(sea_query.text_value("z%")))
+            .add(sea_query.col("cat").is_in([sea_query.text_value("fruit"), sea_query.text_value("veg")]))
+            .add(sea_query.col("cat").is_not_in([sea_query.text_value("meat")]))
+            .add(sea_query.col("deleted_at").is_null())
+            .add(sea_query.col("sku").is_not_null())
+            .add(sea_query.col("price").ne(sea_query.int_value(0)))
+            .add(sea_query.col("price").gte(sea_query.int_value(1)))
+            .add(sea_query.col("stock").gt(sea_query.int_value(0))
+                .and(sea_query.col("price").lt(sea_query.int_value(1000)))
+                .or(sea_query.col("featured").eq(sea_query.bool_value(true)).not()))
+            .add(sea_query.col("price").between_expr(sea_query.col("lo"), sea_query.col("hi")))
+            .add(sea_query.col("total").add(sea_query.col("tax"))
+                .sub_int(1).mul_int(2).div_int(3))
+            .add(sea_query.exists(sea_query.select().column("id").from("orders")))
+            .add(sea_query.col("id").in_subquery(
+                sea_query.select().column("product_id").from("items"))))
+        .group_by_col("cat")
+        .and_having(sea_query.count(sea_query.asterisk()).gt(sea_query.int_value(1)))
+        .order_by_with_nulls("price", .Asc, .Last)
+        .offset(5)
+        .lock_exclusive()
+    show("api tour select", try base.to_string(.Postgres))
+
+    let aliased = sea_query.select().column("id").from_as("products", "p")
+        .join_as(.InnerJoin, "orders", "o",
+            sea_query.col2("o", "product_id").equals(sea_query.col2("p", "id")))
+        .right_join("suppliers",
+            sea_query.col("supplier_id").equals(sea_query.col2("suppliers", "id")))
+        .full_outer_join("warehouses",
+            sea_query.col("warehouse_id").equals(sea_query.col2("warehouses", "id")))
+        .cross_join("currencies")
+    show("api tour joins", try aliased.to_string(.Postgres))
+
+    let sub = sea_query.select().asterisk().from_subquery(
+        sea_query.select().column("id").from("products"), "recent")
+    show("api tour from subquery", try sub.to_string(.Sqlite))
+
+    let distinct_on = sea_query.select().distinct_on(["cat"])
+        .columns(["cat", "id"]).from("products")
+    show("api tour distinct on", try distinct_on.to_string(.Postgres))
+
+    let united = sea_query.select().column("id").from("a")
+        .union(.Intersect, sea_query.select().column("id").from("b"))
+    show("api tour union", try united.to_string(.Postgres))
+
+    let cte = sea_query.select().column("id").from("expensive")
+        .with_cte("expensive",
+            sea_query.select().column("id").from("products")
+                .and_where(sea_query.col("price").gt(sea_query.int_value(100))))
+        .with_cte_cols("cheap", ["id"],
+            sea_query.select().column("id").from("products"))
+        .recursive(true)
+    show("api tour cte", try cte.to_string(.Postgres))
+
+    let copied = sea_query.insert().into_table("archive")
+        .columns(["id", "name"])
+        .select_from(sea_query.select().columns(["id", "name"]).from("products"))
+        .returning_all()
+    show("api tour insert select", try copied.to_string(.Postgres))
+
+    let conflict = try {
+        sea_query.insert().into_table("products")
+            .columns(["sku", "price"])
+            .values([sea_query.text("SKU-002"), sea_query.int(300)])?
+            .on_conflict(sea_query.OnConflict.columns(["sku"])
+                .update_column("price")
+                .value("price", sea_query.int(299))
+                .action_and_where(sea_query.col("price").gt(sea_query.int_value(0))))
+    } catch {
+        e => {
+            let _ = dbg("conflict build failed: ${e}")
+            sea_query.insert()
+        }
+    }
+    show("api tour on conflict", try conflict.to_string(.Postgres))
+
+    let nothing = try {
+        sea_query.insert().into_table("products")
+            .columns(["sku"])
+            .values([sea_query.text("SKU-003")])?
+            .on_conflict(sea_query.OnConflict.column("sku").do_nothing())
+    } catch {
+        e => {
+            let _ = dbg("do nothing build failed: ${e}")
+            sea_query.insert()
+        }
+    }
+    show("api tour do nothing", try nothing.to_string(.Sqlite))
+
+    let bulk = sea_query.update().table("products")
+        .values([sea_query.Assignment { column: "price", expr: sea_query.int(199) }])
+        .from("suppliers")
+        .and_where(sea_query.col("supplier_id").equals(sea_query.col2("suppliers", "id")))
+        .order_by("id", .Asc)
+        .limit(5)
+    show("api tour update from", try bulk.to_string(.Postgres))
+
+    let pruned = sea_query.delete().from_table("products")
+        .and_where(sea_query.col("stock").eq(sea_query.int_value(0)))
+        .order_by("id", .Asc)
+        .limit(10)
+        .returning_col("id")
+    show("api tour delete", try pruned.to_string(.Postgres))
+}
+
+fn show(label: str, sql: Result<str, sea_query.Error>) {
+    match sql {
+        .Ok(s) => {
+            let _ = dbg("${label}: ${s}")
+        },
+        .Err(e) => {
+            let _ = dbg("${label}: failed: ${e}")
+        },
+    }
+}

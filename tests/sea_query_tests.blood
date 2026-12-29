@@ -1,0 +1,733 @@
+namespace sea_query.tests
+
+// Test vectors cross-checked against the Rust sea-query
+// 1.0.2 crate (MIT OR Apache-2.0, SeaQL) on 2026-12-29:
+// the same builder scenarios were run in Rust and Blood and
+// the SQL strings and bound values compared. All data here
+// is fake shop data.
+
+fn pg(q: sea_query.Select) -> str fails { sea_query.Error } {
+    q.to_string(.Postgres)?
+}
+
+fn my(q: sea_query.Select) -> str fails { sea_query.Error } {
+    q.to_string(.MySql)?
+}
+
+fn sq(q: sea_query.Select) -> str fails { sea_query.Error } {
+    q.to_string(.Sqlite)?
+}
+
+test "select limit offset all dialects" {
+    let q = sea_query.select()
+        .columns(["id", "name", "price"])
+        .from("products")
+        .limit(10)
+        .offset(100)
+    assert pg(q)? == "SELECT \"id\", \"name\", \"price\" FROM \"products\" LIMIT 10 OFFSET 100"
+    assert my(q)? == "SELECT `id`, `name`, `price` FROM `products` LIMIT 10 OFFSET 100"
+    assert sq(q)? == "SELECT \"id\", \"name\", \"price\" FROM \"products\" LIMIT 10 OFFSET 100"
+    let built = q.build(.Postgres)?
+    assert built.sql
+        == "SELECT \"id\", \"name\", \"price\" FROM \"products\" LIMIT $1 OFFSET $2"
+    assert built.values == [sea_query.Value.UInt(10), sea_query.Value.UInt(100)]
+    let built_my = q.build(.MySql)?
+    assert built_my.sql
+        == "SELECT `id`, `name`, `price` FROM `products` LIMIT ? OFFSET ?"
+    assert built_my.values == built.values
+}
+
+test "where values and string escaping" {
+    let q = sea_query.select()
+        .column("id")
+        .from("products")
+        .and_where(sea_query.col("price").gt(sea_query.int_value(100)))
+        .and_where(sea_query.col("name").eq(sea_query.text_value("O'Brien")))
+    assert pg(q)?
+        == "SELECT \"id\" FROM \"products\" WHERE \"price\" > 100 AND \"name\" = E'O\\'Brien'"
+    assert my(q)?
+        == "SELECT `id` FROM `products` WHERE `price` > 100 AND `name` = 'O\\'Brien'"
+    assert sq(q)?
+        == "SELECT \"id\" FROM \"products\" WHERE \"price\" > 100 AND \"name\" = 'O''Brien'"
+    let built = q.build(.Postgres)?
+    assert built.sql
+        == "SELECT \"id\" FROM \"products\" WHERE \"price\" > $1 AND \"name\" = $2"
+    assert built.values
+        == [sea_query.Value.Int(100), sea_query.Value.Text("O'Brien")]
+}
+
+test "qualified columns and in list" {
+    let q = sea_query.select()
+        .column2("products", "id")
+        .from("products")
+        .and_where(sea_query.col2("products", "id").is_in([
+            sea_query.int_value(3),
+            sea_query.int_value(4),
+        ]))
+    assert pg(q)?
+        == "SELECT \"products\".\"id\" FROM \"products\" WHERE \"products\".\"id\" IN (3, 4)"
+    let built = q.build(.Sqlite)?
+    assert built.sql
+        == "SELECT \"products\".\"id\" FROM \"products\" WHERE \"products\".\"id\" IN (?, ?)"
+    // A dotted plain name is one identifier, like Rust.
+    let dotted = sea_query.select().columns(["orders.id"]).from("orders")
+    assert pg(dotted)? == "SELECT \"orders.id\" FROM \"orders\""
+}
+
+test "distinct and order by" {
+    let q = sea_query.select()
+        .distinct()
+        .column("category")
+        .from("products")
+        .order_by("category", .Asc)
+        .order_by("price", .Desc)
+    assert pg(q)?
+        == "SELECT DISTINCT \"category\" FROM \"products\" ORDER BY \"category\" ASC, \"price\" DESC"
+}
+
+test "asterisk count and aggregates" {
+    let q = sea_query.select()
+        .asterisk()
+        .expr(sea_query.count(sea_query.col("id")))
+        .from("products")
+    assert pg(q)? == "SELECT *, COUNT(\"id\") FROM \"products\""
+    let agg = sea_query.select()
+        .expr(sea_query.col("price").max())
+        .expr(sea_query.col("price").min())
+        .expr(sea_query.col("price").sum())
+        .expr(sea_query.col("price").avg())
+        .from("products")
+    assert pg(agg)?
+        == "SELECT MAX(\"price\"), MIN(\"price\"), SUM(\"price\"), AVG(\"price\") FROM \"products\""
+    let distinct_count = sea_query.select()
+        .expr(sea_query.count_distinct(sea_query.col("cat")))
+        .from("t")
+    assert pg(distinct_count)? == "SELECT COUNT(DISTINCT \"cat\") FROM \"t\""
+    let qualified_star = sea_query.select().column2("t", "*").from("t")
+    assert pg(qualified_star)? == "SELECT \"t\".* FROM \"t\""
+}
+
+test "group by having" {
+    let q = sea_query.select()
+        .column("category")
+        .expr(sea_query.count(sea_query.asterisk()))
+        .from("products")
+        .group_by_col("category")
+        .and_having(sea_query.col("category").ne(sea_query.text_value("misc")))
+    assert pg(q)?
+        == "SELECT \"category\", COUNT(*) FROM \"products\" GROUP BY \"category\" HAVING \"category\" <> 'misc'"
+    let built = q.build(.Postgres)?
+    assert built.values == [sea_query.Value.Text("misc")]
+}
+
+test "joins" {
+    let q = sea_query.select()
+        .column2("orders", "id")
+        .column2("users", "name")
+        .from("orders")
+        .left_join(
+            "users",
+            sea_query.col2("orders", "user_id").equals(sea_query.col2("users", "id")),
+        )
+        .inner_join(
+            "items",
+            sea_query.col2("orders", "id").equals(sea_query.col2("items", "order_id")),
+        )
+    assert pg(q)?
+        == "SELECT \"orders\".\"id\", \"users\".\"name\" FROM \"orders\" LEFT JOIN \"users\" ON \"orders\".\"user_id\" = \"users\".\"id\" INNER JOIN \"items\" ON \"orders\".\"id\" = \"items\".\"order_id\""
+    let kinds = sea_query.select()
+        .column("id")
+        .from("a")
+        .right_join("b", sea_query.col2("a", "id").equals(sea_query.col2("b", "a_id")))
+        .cross_join("d")
+    assert pg(kinds)?
+        == "SELECT \"id\" FROM \"a\" RIGHT JOIN \"b\" ON \"a\".\"id\" = \"b\".\"a_id\" CROSS JOIN \"d\""
+    let full = sea_query.select()
+        .column("id")
+        .from("a")
+        .full_outer_join("c", sea_query.col2("a", "id").equals(sea_query.col2("c", "a_id")))
+    assert pg(full)?
+        == "SELECT \"id\" FROM \"a\" FULL OUTER JOIN \"c\" ON \"a\".\"id\" = \"c\".\"a_id\""
+    assert sq(full)?
+        == "SELECT \"id\" FROM \"a\" FULL OUTER JOIN \"c\" ON \"a\".\"id\" = \"c\".\"a_id\""
+    // Rust panics on MySQL FULL OUTER JOIN; Blood fails.
+    let failed = try { full.to_string(.MySql)? } catch {
+        sea_query.Error.Unsupported(message) => message,
+        sea_query.Error.ValuesMismatch { .. } => "unexpected mismatch",
+    }
+    assert failed == "Mysql does not support FULL OUTER JOIN"
+    let aliased = sea_query.select()
+        .column("id")
+        .from_as("orders", "o")
+        .join_as(
+            .InnerJoin,
+            "users",
+            "u",
+            sea_query.col2("o", "user_id").equals(sea_query.col2("u", "id")),
+        )
+    assert pg(aliased)?
+        == "SELECT \"id\" FROM \"orders\" AS \"o\" INNER JOIN \"users\" AS \"u\" ON \"o\".\"user_id\" = \"u\".\"id\""
+}
+
+test "conditions between like null" {
+    let q = sea_query.select()
+        .column("id")
+        .from("products")
+        .and_where(sea_query.col("price").between(
+            sea_query.int_value(10),
+            sea_query.int_value(20),
+        ))
+        .and_where(sea_query.col("name").like(sea_query.text_value("a%")))
+        .and_where(sea_query.col("deleted_at").is_null())
+        .and_where(sea_query.col("stock").is_not_null())
+    assert pg(q)?
+        == "SELECT \"id\" FROM \"products\" WHERE (\"price\" BETWEEN 10 AND 20) AND \"name\" LIKE 'a%' AND \"deleted_at\" IS NULL AND \"stock\" IS NOT NULL"
+    let built = q.build(.Postgres)?
+    assert built.sql
+        == "SELECT \"id\" FROM \"products\" WHERE (\"price\" BETWEEN $1 AND $2) AND \"name\" LIKE $3 AND \"deleted_at\" IS NULL AND \"stock\" IS NOT NULL"
+    assert built.values.len() == 3
+    // A lone BETWEEN is not parenthesized.
+    let lone = sea_query.select()
+        .column("id")
+        .from("t")
+        .and_where(sea_query.col("p").between(sea_query.int_value(1), sea_query.int_value(5)))
+    assert pg(lone)? == "SELECT \"id\" FROM \"t\" WHERE \"p\" BETWEEN 1 AND 5"
+    let negated = sea_query.select()
+        .column("id")
+        .from("products")
+        .and_where(sea_query.col("a").not_between(
+            sea_query.int_value(1),
+            sea_query.int_value(5),
+        ))
+        .and_where(sea_query.col("b").not_like(sea_query.text_value("x%")))
+        .and_where(sea_query.col("c").is_not_in([
+            sea_query.int_value(7),
+            sea_query.int_value(8),
+        ]))
+        .and_where(sea_query.col("d").lte(sea_query.int_value(9)))
+    assert pg(negated)?
+        == "SELECT \"id\" FROM \"products\" WHERE (\"a\" NOT BETWEEN 1 AND 5) AND \"b\" NOT LIKE 'x%' AND \"c\" NOT IN (7, 8) AND \"d\" <= 9"
+    let expr_between = sea_query.select()
+        .column("id")
+        .from("t")
+        .and_where(sea_query.col("price").between_expr(
+            sea_query.col("lo"),
+            sea_query.col("hi"),
+        ))
+    assert pg(expr_between)?
+        == "SELECT \"id\" FROM \"t\" WHERE \"price\" BETWEEN \"lo\" AND \"hi\""
+}
+
+test "condition groups and logic" {
+    let chained = sea_query.select()
+        .column("id")
+        .from("products")
+        .and_where(
+            sea_query.col("a").ne(sea_query.int_value(1))
+                .or(sea_query.col("b").lt(sea_query.int_value(2)))
+                .and(sea_query.col("c").gte(sea_query.int_value(3))),
+        )
+    assert pg(chained)?
+        == "SELECT \"id\" FROM \"products\" WHERE (\"a\" <> 1 OR \"b\" < 2) AND \"c\" >= 3"
+    let any = sea_query.select()
+        .column("id")
+        .from("products")
+        .cond_where(sea_query.Cond.any()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .add(sea_query.col("b").eq(sea_query.int_value(2))))
+    assert pg(any)? == "SELECT \"id\" FROM \"products\" WHERE \"a\" = 1 OR \"b\" = 2"
+    let nested = sea_query.select()
+        .column("id")
+        .from("t")
+        .cond_where(sea_query.Cond.all()
+            .add(sea_query.col("a").eq(sea_query.int_value(1)))
+            .add_cond(sea_query.Cond.any()
+                .add(sea_query.col("b").eq(sea_query.int_value(2)))
+                .add(sea_query.col("c").eq(sea_query.int_value(3)))))
+    assert pg(nested)?
+        == "SELECT \"id\" FROM \"t\" WHERE \"a\" = 1 AND (\"b\" = 2 OR \"c\" = 3)"
+    let negated = sea_query.select()
+        .column("id")
+        .from("t")
+        .and_where(sea_query.col("a").eq(sea_query.int_value(1)).not())
+    assert pg(negated)? == "SELECT \"id\" FROM \"t\" WHERE NOT \"a\" = 1"
+}
+
+test "empty in list" {
+    let empty_in = sea_query.select()
+        .column("id")
+        .from("t")
+        .and_where(sea_query.col("a").is_in([]))
+    assert pg(empty_in)? == "SELECT \"id\" FROM \"t\" WHERE 1 = 2"
+    let built = empty_in.build(.Postgres)?
+    assert built.sql == "SELECT \"id\" FROM \"t\" WHERE $1 = $2"
+    assert built.values == [sea_query.Value.Int(1), sea_query.Value.Int(2)]
+    let empty_not_in = sea_query.select()
+        .column("id")
+        .from("t")
+        .and_where(sea_query.col("a").is_not_in([]))
+    assert pg(empty_not_in)? == "SELECT \"id\" FROM \"t\" WHERE 1 = 1"
+}
+
+test "aliases case cast" {
+    let aliased = sea_query.select()
+        .expr_as(sea_query.col("price").mul_int(2), "double_price")
+        .from_as("products", "p")
+    assert pg(aliased)?
+        == "SELECT \"price\" * 2 AS \"double_price\" FROM \"products\" AS \"p\""
+    let case_q = sea_query.select()
+        .expr(sea_query.case(
+            sea_query.Cond.all().add(sea_query.col("price").gt(sea_query.int_value(100))),
+            sea_query.text("expensive"),
+        ).case_else(sea_query.text("cheap")))
+        .from("products")
+    assert pg(case_q)?
+        == "SELECT (CASE WHEN (\"price\" > 100) THEN 'expensive' ELSE 'cheap' END) FROM \"products\""
+    let multi_case = sea_query.select()
+        .expr(sea_query.case(
+            sea_query.Cond.all().add(sea_query.col("p").gt(sea_query.int_value(100))),
+            sea_query.text("big"),
+        ).case_when(
+            sea_query.Cond.all().add(sea_query.col("p").gt(sea_query.int_value(10))),
+            sea_query.text("mid"),
+        ))
+        .from("t")
+    assert pg(multi_case)?
+        == "SELECT (CASE WHEN (\"p\" > 100) THEN 'big' WHEN (\"p\" > 10) THEN 'mid' END) FROM \"t\""
+    let cast_q = sea_query.select()
+        .expr(sea_query.col("price").cast_as("TEXT"))
+        .from("products")
+    assert pg(cast_q)? == "SELECT CAST(\"price\" AS TEXT) FROM \"products\""
+    assert my(cast_q)? == "SELECT CAST(`price` AS TEXT) FROM `products`"
+}
+
+test "subqueries exists in" {
+    let from_sub = sea_query.select()
+        .column("aspect")
+        .from_subquery(
+            sea_query.select().columns(["image", "aspect"]).from("glyph"),
+            "subglyph",
+        )
+    assert pg(from_sub)?
+        == "SELECT \"aspect\" FROM (SELECT \"image\", \"aspect\" FROM \"glyph\") AS \"subglyph\""
+    let exists_q = sea_query.select()
+        .column("id")
+        .from("users")
+        .and_where(sea_query.exists(
+            sea_query.select()
+                .expr(sea_query.int(1))
+                .from("orders")
+                .and_where(sea_query.col2("orders", "user_id")
+                    .equals(sea_query.col2("users", "id")))
+                .and_where(sea_query.col("total").gt(sea_query.int_value(50))),
+        ))
+    assert pg(exists_q)?
+        == "SELECT \"id\" FROM \"users\" WHERE EXISTS(SELECT 1 FROM \"orders\" WHERE \"orders\".\"user_id\" = \"users\".\"id\" AND \"total\" > 50)"
+    let built = exists_q.build(.Postgres)?
+    assert built.sql
+        == "SELECT \"id\" FROM \"users\" WHERE EXISTS(SELECT $1 FROM \"orders\" WHERE \"orders\".\"user_id\" = \"users\".\"id\" AND \"total\" > $2)"
+    assert built.values == [sea_query.Value.Int(1), sea_query.Value.Int(50)]
+    let in_sub = sea_query.select()
+        .column("id")
+        .from("users")
+        .and_where(sea_query.col("id").in_subquery(
+            sea_query.select()
+                .column("user_id")
+                .from("orders")
+                .and_where(sea_query.col("total").gt(sea_query.int_value(50))),
+        ))
+    assert pg(in_sub)?
+        == "SELECT \"id\" FROM \"users\" WHERE \"id\" IN (SELECT \"user_id\" FROM \"orders\" WHERE \"total\" > 50)"
+}
+
+test "unions" {
+    let q = sea_query.select()
+        .column("id")
+        .from("a")
+        .union(.Distinct, sea_query.select().column("id").from("b"))
+    assert pg(q)? == "SELECT \"id\" FROM \"a\" UNION (SELECT \"id\" FROM \"b\")"
+    assert my(q)? == "SELECT `id` FROM `a` UNION (SELECT `id` FROM `b`)"
+    assert sq(q)? == "SELECT \"id\" FROM \"a\" UNION SELECT \"id\" FROM \"b\""
+    let all_kinds = sea_query.select()
+        .column("id")
+        .from("a")
+        .union(.All, sea_query.select().column("id").from("b"))
+        .union(.Intersect, sea_query.select().column("id").from("c"))
+        .union(.Except, sea_query.select().column("id").from("d"))
+    assert pg(all_kinds)?
+        == "SELECT \"id\" FROM \"a\" UNION ALL (SELECT \"id\" FROM \"b\") INTERSECT (SELECT \"id\" FROM \"c\") EXCEPT (SELECT \"id\" FROM \"d\")"
+    assert sq(all_kinds)?
+        == "SELECT \"id\" FROM \"a\" UNION ALL SELECT \"id\" FROM \"b\" INTERSECT SELECT \"id\" FROM \"c\" EXCEPT SELECT \"id\" FROM \"d\""
+    let ordered = sea_query.select()
+        .column("id")
+        .from("t")
+        .limit(10)
+        .order_by("id", .Asc)
+        .union(.Distinct, sea_query.select().column("id").from("u"))
+    assert pg(ordered)?
+        == "SELECT \"id\" FROM \"t\" UNION (SELECT \"id\" FROM \"u\") ORDER BY \"id\" ASC LIMIT 10"
+}
+
+test "insert rows" {
+    let one = sea_query.insert()
+        .into_table("products")
+        .columns(["name", "price"])
+        .values([sea_query.text("apple"), sea_query.int(10)])?
+    assert one.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"name\", \"price\") VALUES ('apple', 10)"
+    assert one.to_string(.MySql)?
+        == "INSERT INTO `products` (`name`, `price`) VALUES ('apple', 10)"
+    let built = one.build(.Postgres)?
+    assert built.sql == "INSERT INTO \"products\" (\"name\", \"price\") VALUES ($1, $2)"
+    assert built.values
+        == [sea_query.Value.Text("apple"), sea_query.Value.Int(10)]
+    let two = sea_query.insert()
+        .into_table("products")
+        .columns(["name", "price"])
+        .values([sea_query.text("apple"), sea_query.int(10)])?
+        .values([sea_query.text("pear"), sea_query.int(20)])?
+    assert two.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"name\", \"price\") VALUES ('apple', 10), ('pear', 20)"
+    let built_two = two.build(.Postgres)?
+    assert built_two.sql
+        == "INSERT INTO \"products\" (\"name\", \"price\") VALUES ($1, $2), ($3, $4)"
+    assert built_two.values.len() == 4
+}
+
+test "insert values mismatch fails" {
+    let failed = try {
+        sea_query.insert()
+            .into_table("products")
+            .columns(["name", "price"])
+            .values([sea_query.text("apple")])?
+        0
+    } catch {
+        e => match e {
+            .ValuesMismatch { expected, got } => expected * 10 + got,
+            _ => 0,
+        }
+    }
+    assert failed == 21
+}
+
+test "insert on conflict" {
+    let nothing = sea_query.insert()
+        .into_table("products")
+        .columns(["id", "name"])
+        .values([sea_query.int(1), sea_query.text("apple")])?
+        .on_conflict(sea_query.OnConflict.column("id").do_nothing())
+    assert nothing.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"id\", \"name\") VALUES (1, 'apple') ON CONFLICT (\"id\") DO NOTHING"
+    assert nothing.to_string(.MySql)?
+        == "INSERT INTO `products` (`id`, `name`) VALUES (1, 'apple') ON DUPLICATE KEY IGNORE"
+    assert nothing.to_string(.Sqlite)?
+        == "INSERT INTO \"products\" (\"id\", \"name\") VALUES (1, 'apple') ON CONFLICT (\"id\") DO NOTHING"
+    let update_cols = sea_query.insert()
+        .into_table("products")
+        .columns(["id", "name", "price"])
+        .values([sea_query.int(1), sea_query.text("apple"), sea_query.int(10)])?
+        .on_conflict(sea_query.OnConflict.column("id").update_columns(["name", "price"]))
+    assert update_cols.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"id\", \"name\", \"price\") VALUES (1, 'apple', 10) ON CONFLICT (\"id\") DO UPDATE SET \"name\" = \"excluded\".\"name\", \"price\" = \"excluded\".\"price\""
+    assert update_cols.to_string(.MySql)?
+        == "INSERT INTO `products` (`id`, `name`, `price`) VALUES (1, 'apple', 10) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `price` = VALUES(`price`)"
+    let multi_target = sea_query.insert()
+        .into_table("products")
+        .columns(["id", "name"])
+        .values([sea_query.int(1), sea_query.text("apple")])?
+        .on_conflict(sea_query.OnConflict.columns(["id", "name"]).do_nothing())
+    assert multi_target.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"id\", \"name\") VALUES (1, 'apple') ON CONFLICT (\"id\", \"name\") DO NOTHING"
+    let set_value = sea_query.insert()
+        .into_table("t")
+        .columns(["id", "n"])
+        .values([sea_query.int(1), sea_query.text("a")])?
+        .on_conflict(sea_query.OnConflict.column("id").value("n", sea_query.text("b")))
+    assert set_value.to_string(.Postgres)?
+        == "INSERT INTO \"t\" (\"id\", \"n\") VALUES (1, 'a') ON CONFLICT (\"id\") DO UPDATE SET \"n\" = 'b'"
+    let built = set_value.build(.Postgres)?
+    assert built.sql
+        == "INSERT INTO \"t\" (\"id\", \"n\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"n\" = $3"
+    let action_where = sea_query.insert()
+        .into_table("t")
+        .columns(["id", "n"])
+        .values([sea_query.int(1), sea_query.text("a")])?
+        .on_conflict(sea_query.OnConflict.column("id")
+            .update_column("n")
+            .action_and_where(sea_query.col("n").ne(sea_query.text_value("x"))))
+    assert action_where.to_string(.Postgres)?
+        == "INSERT INTO \"t\" (\"id\", \"n\") VALUES (1, 'a') ON CONFLICT (\"id\") DO UPDATE SET \"n\" = \"excluded\".\"n\" WHERE \"n\" <> 'x'"
+    assert action_where.to_string(.MySql)?
+        == "INSERT INTO `t` (`id`, `n`) VALUES (1, 'a') ON DUPLICATE KEY UPDATE `n` = VALUES(`n`)"
+}
+
+test "insert returning and select" {
+    let returning = sea_query.insert()
+        .into_table("products")
+        .columns(["name"])
+        .values([sea_query.text("apple")])?
+        .returning_col("id")
+    assert returning.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"name\") VALUES ('apple') RETURNING \"id\""
+    // Rust silently drops RETURNING on MySQL.
+    assert returning.to_string(.MySql)?
+        == "INSERT INTO `products` (`name`) VALUES ('apple')"
+    assert returning.to_string(.Sqlite)?
+        == "INSERT INTO \"products\" (\"name\") VALUES ('apple') RETURNING \"id\""
+    let returning_all = sea_query.insert()
+        .into_table("products")
+        .columns(["name"])
+        .values([sea_query.text("apple")])?
+        .returning_all()
+    assert returning_all.to_string(.Postgres)?
+        == "INSERT INTO \"products\" (\"name\") VALUES ('apple') RETURNING *"
+    // returning_col replaces, like Rust.
+    let replaced = sea_query.insert()
+        .into_table("t")
+        .columns(["a"])
+        .values([sea_query.int(1)])?
+        .returning_col("id")
+        .returning_col("a")
+    assert replaced.to_string(.Postgres)?
+        == "INSERT INTO \"t\" (\"a\") VALUES (1) RETURNING \"a\""
+    let from_select = sea_query.insert()
+        .into_table("archive")
+        .columns(["id", "name"])
+        .select_from(sea_query.select().columns(["id", "name"]).from("products"))
+    assert from_select.to_string(.Postgres)?
+        == "INSERT INTO \"archive\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM \"products\""
+}
+
+test "update statements" {
+    let q = sea_query.update()
+        .table("products")
+        .values([
+            sea_query.Assignment { column: "name", expr: sea_query.text("apple") },
+            sea_query.Assignment { column: "price", expr: sea_query.int(12) },
+        ])
+        .and_where(sea_query.col("id").eq(sea_query.int_value(1)))
+    assert q.to_string(.Postgres)?
+        == "UPDATE \"products\" SET \"name\" = 'apple', \"price\" = 12 WHERE \"id\" = 1"
+    let built = q.build(.Postgres)?
+    assert built.sql == "UPDATE \"products\" SET \"name\" = $1, \"price\" = $2 WHERE \"id\" = $3"
+    assert built.values.len() == 3
+    let expr_value = sea_query.update()
+        .table("products")
+        .value("stock", sea_query.col("stock").sub_int(1))
+        .and_where(sea_query.col("id").eq(sea_query.int_value(1)))
+        .returning_col("stock")
+    assert expr_value.to_string(.Postgres)?
+        == "UPDATE \"products\" SET \"stock\" = \"stock\" - 1 WHERE \"id\" = 1 RETURNING \"stock\""
+    assert expr_value.to_string(.MySql)?
+        == "UPDATE `products` SET `stock` = `stock` - 1 WHERE `id` = 1"
+    let ordered = sea_query.update()
+        .table("products")
+        .value("price", sea_query.int(12))
+        .order_by("id", .Asc)
+        .limit(5)
+    assert ordered.to_string(.Postgres)?
+        == "UPDATE \"products\" SET \"price\" = 12 ORDER BY \"id\" ASC LIMIT 5"
+    let from_q = sea_query.update()
+        .table("t")
+        .value("a", sea_query.int(1))
+        .from("u")
+        .and_where(sea_query.col2("t", "id").equals(sea_query.col2("u", "id")))
+    assert from_q.to_string(.Postgres)?
+        == "UPDATE \"t\" SET \"a\" = 1 FROM \"u\" WHERE \"t\".\"id\" = \"u\".\"id\""
+    assert from_q.to_string(.MySql)?
+        == "UPDATE `t` JOIN `u` ON `t`.`id` = `u`.`id` SET `t`.`a` = 1"
+    assert from_q.to_string(.Sqlite)?
+        == "UPDATE \"t\" SET \"a\" = 1 FROM \"u\" WHERE \"t\".\"id\" = \"u\".\"id\""
+}
+
+test "delete statements" {
+    let q = sea_query.delete()
+        .from_table("products")
+        .and_where(sea_query.col("id").eq(sea_query.int_value(1)))
+    assert q.to_string(.Postgres)? == "DELETE FROM \"products\" WHERE \"id\" = 1"
+    assert q.to_string(.MySql)? == "DELETE FROM `products` WHERE `id` = 1"
+    let returning = sea_query.delete()
+        .from_table("products")
+        .and_where(sea_query.col("price").lt(sea_query.int_value(5)))
+        .returning_col("id")
+    assert returning.to_string(.Postgres)?
+        == "DELETE FROM \"products\" WHERE \"price\" < 5 RETURNING \"id\""
+    assert returning.to_string(.MySql)?
+        == "DELETE FROM `products` WHERE `price` < 5"
+    let ordered = sea_query.delete()
+        .from_table("t")
+        .order_by("id", .Asc)
+        .limit(3)
+    assert ordered.to_string(.Postgres)?
+        == "DELETE FROM \"t\" ORDER BY \"id\" ASC LIMIT 3"
+}
+
+test "value literals" {
+    let q = sea_query.select()
+        .expr(sea_query.value(sea_query.bool_value(true)))
+        .expr(sea_query.value(sea_query.float_value(1.5)))
+        .expr(sea_query.text("hi"))
+        .expr(sea_query.value(sea_query.null()))
+    assert pg(q)? == "SELECT TRUE, 1.5, 'hi', NULL"
+    let built = q.build(.Postgres)?
+    assert built.sql == "SELECT $1, $2, $3, $4"
+    assert built.values == [
+        sea_query.Value.Bool(true),
+        sea_query.Value.Float(1.5),
+        sea_query.Value.Text("hi"),
+        sea_query.Value.Null,
+    ]
+    let numbers = sea_query.select()
+        .expr(sea_query.int(-3))
+        .expr(sea_query.value(sea_query.float_value(2.0)))
+        .expr(sea_query.value(sea_query.bool_value(false)))
+    assert pg(numbers)? == "SELECT -3, 2, FALSE"
+    let bytes_q = sea_query.select()
+        .expr(sea_query.value(sea_query.bytes_value([1, 2, 255])))
+    assert pg(bytes_q)? == "SELECT '\\x0102FF'"
+    assert my(bytes_q)? == "SELECT x'0102FF'"
+    assert sq(bytes_q)? == "SELECT x'0102FF'"
+    let controls = sea_query.select().expr(sea_query.text("a\nb\tc"))
+    assert pg(controls)? == "SELECT E'a\\nb\\tc'"
+    assert my(controls)? == "SELECT 'a\\nb\\tc'"
+    assert sq(controls)? == "SELECT 'a\nb\tc'"
+}
+
+test "cte with and recursive" {
+    let q = sea_query.select()
+        .column("id")
+        .from("expensive")
+        .with_cte(
+            "expensive",
+            sea_query.select()
+                .column("id")
+                .from("products")
+                .and_where(sea_query.col("price").gt(sea_query.int_value(10))),
+        )
+    assert pg(q)?
+        == "WITH \"expensive\" AS (SELECT \"id\" FROM \"products\" WHERE \"price\" > 10) SELECT \"id\" FROM \"expensive\""
+    let built = q.build(.Postgres)?
+    assert built.sql
+        == "WITH \"expensive\" AS (SELECT \"id\" FROM \"products\" WHERE \"price\" > $1) SELECT \"id\" FROM \"expensive\""
+    let recursive = sea_query.select()
+        .column("id")
+        .from("r")
+        .recursive(true)
+        .with_cte_cols("r", ["id"], sea_query.select().column("id").from("t"))
+    assert pg(recursive)?
+        == "WITH RECURSIVE \"r\" (\"id\") AS (SELECT \"id\" FROM \"t\") SELECT \"id\" FROM \"r\""
+}
+
+test "arithmetic and functions" {
+    let arith = sea_query.select()
+        .expr(sea_query.col("a").add(sea_query.col("b")))
+        .expr(sea_query.col("a").sub_int(1))
+        .expr(sea_query.col("a").mul_int(2))
+        .expr(sea_query.col("a").div_int(3))
+        .from("t")
+    assert pg(arith)? == "SELECT \"a\" + \"b\", \"a\" - 1, \"a\" * 2, \"a\" / 3 FROM \"t\""
+    let nested = sea_query.select()
+        .expr(sea_query.col("a").add(sea_query.col("b")).mul_int(2))
+        .from("t")
+    assert pg(nested)? == "SELECT (\"a\" + \"b\") * 2 FROM \"t\""
+    let funcs = sea_query.select()
+        .expr(sea_query.col("name").if_null(sea_query.text_value("anon")))
+        .expr(sea_query.lower(sea_query.col("name")))
+        .expr(sea_query.upper(sea_query.col("name")))
+        .expr(sea_query.char_length(sea_query.col("name")))
+        .from("users")
+    assert pg(funcs)?
+        == "SELECT COALESCE(\"name\", 'anon'), LOWER(\"name\"), UPPER(\"name\"), CHAR_LENGTH(\"name\") FROM \"users\""
+    assert my(funcs)?
+        == "SELECT IFNULL(`name`, 'anon'), LOWER(`name`), UPPER(`name`), CHAR_LENGTH(`name`) FROM `users`"
+    assert sq(funcs)?
+        == "SELECT IFNULL(\"name\", 'anon'), LOWER(\"name\"), UPPER(\"name\"), LENGTH(\"name\") FROM \"users\""
+    let custom = sea_query.select()
+        .expr(sea_query.func("my_func", [sea_query.col("a"), sea_query.int(1)]))
+        .from("t")
+    assert pg(custom)? == "SELECT my_func(\"a\", 1) FROM \"t\""
+}
+
+test "identifier quoting" {
+    let weird = sea_query.select().column("weird\"name").from("my table")
+    assert pg(weird)? == "SELECT \"weird\"\"name\" FROM \"my table\""
+    assert my(weird)? == "SELECT `weird\"name` FROM `my table`"
+    let backtick = sea_query.select()
+        .column("a`b")
+        .from("t")
+        .and_where(sea_query.col("x").eq(sea_query.text_value("a\\b'c")))
+    assert pg(backtick)? == "SELECT \"a`b\" FROM \"t\" WHERE \"x\" = E'a\\\\b\\'c'"
+    assert my(backtick)? == "SELECT `a``b` FROM `t` WHERE `x` = 'a\\\\b\\'c'"
+    assert sq(backtick)? == "SELECT \"a`b\" FROM \"t\" WHERE \"x\" = 'a\\b''c'"
+    let schema = sea_query.select().column("id").from_schema("schema", "t")
+    assert pg(schema)? == "SELECT \"id\" FROM \"schema\".\"t\""
+}
+
+test "offset null ordering distinct on lock" {
+    let offset_only = sea_query.select().column("id").from("t").offset(5)
+    assert pg(offset_only)? == "SELECT \"id\" FROM \"t\" OFFSET 5"
+    let nulls_last = sea_query.select()
+        .column("id")
+        .from("t")
+        .order_by_with_nulls("price", .Desc, .Last)
+    assert pg(nulls_last)?
+        == "SELECT \"id\" FROM \"t\" ORDER BY \"price\" DESC NULLS LAST"
+    assert my(nulls_last)?
+        == "SELECT `id` FROM `t` ORDER BY `price` IS NULL ASC, `price` DESC"
+    assert sq(nulls_last)?
+        == "SELECT \"id\" FROM \"t\" ORDER BY \"price\" DESC NULLS LAST"
+    let nulls_first = sea_query.select()
+        .column("id")
+        .from("t")
+        .order_by_with_nulls("p", .Asc, .First)
+    assert pg(nulls_first)?
+        == "SELECT \"id\" FROM \"t\" ORDER BY \"p\" ASC NULLS FIRST"
+    assert my(nulls_first)?
+        == "SELECT `id` FROM `t` ORDER BY `p` IS NULL DESC, `p` ASC"
+    let distinct_on = sea_query.select()
+        .distinct_on(["cat"])
+        .columns(["cat", "id"])
+        .from("t")
+    assert pg(distinct_on)? == "SELECT DISTINCT ON (\"cat\") \"cat\", \"id\" FROM \"t\""
+    // Rust drops DISTINCT ON off Postgres, double space kept.
+    assert my(distinct_on)? == "SELECT  `cat`, `id` FROM `t`"
+    assert sq(distinct_on)? == "SELECT  \"cat\", \"id\" FROM \"t\""
+    let locked = sea_query.select().column("id").from("t").lock_exclusive()
+    assert pg(locked)? == "SELECT \"id\" FROM \"t\" FOR UPDATE"
+    assert my(locked)? == "SELECT `id` FROM `t` FOR UPDATE"
+    assert sq(locked)? == "SELECT \"id\" FROM \"t\" "
+}
+
+test "empty builders mirror rust" {
+    // Rust does not validate empty builders; the SQL is
+    // invalid but identical. Documented, not hidden.
+    assert pg(sea_query.select().from("t"))? == "SELECT  FROM \"t\""
+    assert sea_query.insert().into_table("t").to_string(.Postgres)?
+        == "INSERT INTO \"t\" ()"
+    assert sea_query.update().table("t").to_string(.Postgres)? == "UPDATE \"t\" SET "
+    assert sea_query.delete().from_table("t").to_string(.Postgres)?
+        == "DELETE FROM \"t\""
+    assert pg(sea_query.select().expr(sea_query.int(1)))? == "SELECT 1"
+}
+
+test "placeholder numbering across subquery and limit" {
+    let q = sea_query.select()
+        .column("id")
+        .from("users")
+        .and_where(sea_query.col("age").gt(sea_query.int_value(18)))
+        .and_where(sea_query.col("id").in_subquery(
+            sea_query.select()
+                .column("user_id")
+                .from("orders")
+                .and_where(sea_query.col("total").gt(sea_query.int_value(50))),
+        ))
+        .limit(10)
+    let built = q.build(.Postgres)?
+    assert built.sql
+        == "SELECT \"id\" FROM \"users\" WHERE \"age\" > $1 AND \"id\" IN (SELECT \"user_id\" FROM \"orders\" WHERE \"total\" > $2) LIMIT $3"
+    assert built.values == [
+        sea_query.Value.Int(18),
+        sea_query.Value.Int(50),
+        sea_query.Value.UInt(10),
+    ]
+}

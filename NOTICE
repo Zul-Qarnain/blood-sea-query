@@ -1,0 +1,19 @@
+sea_query for Blood — attribution
+=================================
+
+This package is a Blood port of the Rust crate `sea-query`
+version 1.0.2 (https://crates.io/crates/sea-query,
+https://github.com/SeaQL/sea-query), a dynamic SQL query
+builder for MySQL, Postgres and SQLite by the SeaQL team.
+
+The Rust crate is dual licensed MIT OR Apache-2.0.
+
+The builder semantics, dialect rendering (identifier
+quoting, placeholder styles, literal escaping, on-conflict
+and returning behaviour) and the SQL test vectors in
+tests/sea_query_tests.blood mirror the Rust crate's
+observed output. The Blood implementation itself was
+written independently for the Rust to Blood series; no
+Rust source code is reproduced.
+
+This Blood implementation is MIT licensed; see LICENSE.

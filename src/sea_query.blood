@@ -1,0 +1,2130 @@
+namespace sea_query
+
+// Dynamic SQL query builder, ported from the Rust `sea-query`
+// crate 1.0.2 (SeaQL, MIT OR Apache-2.0). Behaviour, dialect
+// quirks and test vectors mirror the Rust crate; the
+// implementation is independent.
+//
+// This package only builds SQL text plus bound values. It never
+// opens a database connection (`caps: []`): hand `Built.sql` and
+// `Built.values` to Blood's `sql`/`bsqlite`/`pg` packages or any
+// driver. `build(dialect)` binds every value as a placeholder
+// (`$1, $2, ...` on Postgres, `?` on MySQL/SQLite, in the exact
+// order values are written); `to_string(dialect)` inlines values
+// with dialect escaping, like Rust's `to_string`. Prefer
+// `build` for anything user-supplied.
+//
+// Identifiers are quoted per dialect (`"name"` Postgres/SQLite,
+// `` `name` `` MySQL) with the quote character doubled inside.
+// A plain column name is one identifier even if it contains a
+// dot, exactly like Rust string identifiers: `col("orders.id")`
+// renders `"orders.id"`, while `col2("orders", "id")` renders
+// `"orders"."id"`.
+
+/// Which SQL dialect to render for, mirroring Rust's
+/// `PostgresQueryBuilder`, `MysqlQueryBuilder` and
+/// `SqliteQueryBuilder`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Dialect {
+    Postgres,
+    MySql,
+    Sqlite,
+}
+
+/// A bound value. Rust sea-query has many numeric widths plus
+/// chrono/uuid/json feature types; Blood keeps the portable
+/// core. `Json` carries JSON text and binds like text, but stays
+/// distinct so callers can route it to a JSON column type.
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Text(str),
+    Bytes(Vec<u8>),
+    Json(str),
+}
+
+/// The result of `build`: SQL with placeholders plus the values
+/// to bind, in placeholder order.
+@derive(std.Eq, std.Show)
+pub struct Built {
+    pub sql: str,
+    pub values: Vec<Value> = [],
+}
+
+/// Why building failed. Rust panics in these spots
+/// (`values_panic`, FULL OUTER JOIN on MySQL); Blood fails
+/// instead so callers can handle it.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// A feature the dialect cannot express, with a message
+    /// naming it (for example FULL OUTER JOIN on MySQL).
+    Unsupported(str),
+    /// An insert row whose value count differs from the column
+    /// count, mirroring Rust `values` returning an error.
+    ValuesMismatch { expected: u64, got: u64 },
+}
+
+/// Sort direction, mirroring Rust `Order`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Order {
+    Asc,
+    Desc,
+}
+
+/// Where NULLs sort, mirroring Rust `NullOrdering`. MySQL has
+/// no NULLS FIRST/LAST syntax, so it is emulated with an extra
+/// `IS NULL` sort key, exactly like Rust.
+@derive(Copy, std.Eq, std.Show)
+pub enum NullOrdering {
+    First,
+    Last,
+}
+
+/// Join kind, mirroring Rust `JoinType`.
+@derive(Copy, std.Eq, std.Show)
+pub enum JoinType {
+    InnerJoin,
+    LeftJoin,
+    RightJoin,
+    FullOuterJoin,
+    CrossJoin,
+}
+
+/// Set operation kind, mirroring Rust `UnionType`.
+@derive(Copy, std.Eq, std.Show)
+pub enum UnionType {
+    Distinct,
+    All,
+    Intersect,
+    Except,
+}
+
+/// Row lock kind, mirroring Rust `LockType`. SQLite renders no
+/// lock clause (Rust leaves a trailing space; so does this).
+@derive(Copy, std.Eq, std.Show)
+pub enum LockType {
+    Update,
+    Share,
+}
+
+/// Binary operators. Comparison, arithmetic and logical
+/// operators render with Rust sea-query's parenthesization:
+/// a nested binary expression is parenthesized unless it binds
+/// tighter than its parent (or is the same left-associative
+/// operator on the left).
+@derive(Copy, std.Eq, std.Show)
+pub enum BinOp {
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Gte,
+    Lte,
+    Like,
+    NotLike,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+}
+
+/// One `WHEN condition THEN result` arm of a CASE expression.
+@derive(std.Eq, std.Show)
+pub struct CaseWhen {
+    pub condition: Cond,
+    pub result: Expr,
+}
+
+/// A SQL expression: column, bound value, function call,
+/// condition, subquery and friends, mirroring Rust `Expr` /
+/// `SimpleExpr` for the covered surface.
+@derive(std.Eq, std.Show)
+pub enum Expr {
+    /// `*`
+    Asterisk,
+    /// A column, optionally table-qualified. The name `*`
+    /// renders `"table".*`.
+    Column { table: Option<str>, name: str },
+    /// A bound value (placeholder in `build`, literal in
+    /// `to_string`).
+    Value(Value),
+    Binary { left: Expr, op: BinOp, right: Expr },
+    Between { expr: Expr, low: Expr, high: Expr, negated: bool },
+    InList { expr: Expr, values: Vec<Value>, negated: bool },
+    InSubquery { expr: Expr, query: Select, negated: bool },
+    IsNull { expr: Expr, negated: bool },
+    Not(Expr),
+    /// Function call. `name` is written as given (built-in
+    /// helpers use the canonical uppercase name); the sentinel
+    /// names `IF_NULL` and `CHAR_LENGTH` render per dialect
+    /// (`COALESCE`/`IFNULL`, `CHAR_LENGTH`/`LENGTH`).
+    Func { name: str, args: Vec<Expr>, distinct: bool },
+    Cast { expr: Expr, type_name: str },
+    Case { whens: Vec<CaseWhen>, else_: Option<Expr> },
+    Exists(Select),
+    /// Scalar subquery: `(SELECT ...)`.
+    Subquery(Select),
+}
+
+/// One item inside a `Cond`: a plain expression or a nested
+/// condition group.
+@derive(std.Eq, std.Show)
+pub enum CondItem {
+    Expr(Expr),
+    Nested(Cond),
+}
+
+/// A condition group, mirroring Rust `Condition` / `Cond`:
+/// `Cond.all()` joins with AND, `Cond.any()` with OR. A nested
+/// group of the other kind is parenthesized.
+@derive(std.Eq, std.Show)
+pub struct Cond {
+    pub any: bool = false,
+    pub negated: bool = false,
+    pub items: Vec<CondItem> = [],
+}
+
+/// A table reference: plain (optionally schema-qualified and
+/// aliased) or a subquery with an alias.
+@derive(std.Eq, std.Show)
+pub enum TableRef {
+    Table { parts: Vec<str>, alias: Option<str> },
+    Subquery { query: Select, alias: str },
+}
+
+/// One JOIN clause. `on` is `.None` for CROSS JOIN.
+@derive(std.Eq, std.Show)
+pub struct Join {
+    pub kind: JoinType,
+    pub table: TableRef,
+    pub on: Option<Cond>,
+}
+
+/// One selected expression with an optional alias.
+@derive(std.Eq, std.Show)
+pub struct SelectExpr {
+    pub expr: Expr,
+    pub alias: Option<str>,
+}
+
+/// One ORDER BY key.
+@derive(std.Eq, std.Show)
+pub struct OrderExpr {
+    pub expr: Expr,
+    pub order: Order,
+    pub nulls: Option<NullOrdering>,
+}
+
+/// One set operation against another SELECT.
+@derive(std.Eq, std.Show)
+pub struct UnionClause {
+    pub kind: UnionType,
+    pub query: Select,
+}
+
+/// One common table expression (`WITH name [(cols)] AS (...)`).
+@derive(std.Eq, std.Show)
+pub struct Cte {
+    pub name: str,
+    pub columns: Vec<str> = [],
+    pub query: Select,
+}
+
+/// `RETURNING` clause. Calling `returning_col` again replaces
+/// the clause, exactly like Rust.
+@derive(std.Eq, std.Show)
+pub enum Returning {
+    None,
+    All,
+    Columns(Vec<str>),
+}
+
+/// A SELECT statement builder, mirroring Rust
+/// `SelectStatement`. Methods consume and return the builder,
+/// so calls chain: `select().column("id").from("t")`.
+@derive(std.Eq, std.Show)
+pub struct Select {
+    pub distinct: bool = false,
+    pub distinct_on: Vec<str> = [],
+    pub selects: Vec<SelectExpr> = [],
+    pub from: Vec<TableRef> = [],
+    pub joins: Vec<Join> = [],
+    pub where_: Option<Cond> = .None,
+    pub group_by: Vec<Expr> = [],
+    pub having: Option<Cond> = .None,
+    pub order_by: Vec<OrderExpr> = [],
+    pub limit: Option<u64> = .None,
+    pub offset: Option<u64> = .None,
+    pub unions: Vec<UnionClause> = [],
+    pub ctes: Vec<Cte> = [],
+    pub recursive: bool = false,
+    pub lock: Option<LockType> = .None,
+}
+
+/// What to do on a uniqueness conflict, mirroring Rust
+/// `OnConflict`. Postgres/SQLite render `ON CONFLICT ...`;
+/// MySQL renders `ON DUPLICATE KEY IGNORE` / `UPDATE ...`
+/// with `VALUES(col)` references, like Rust.
+@derive(std.Eq, std.Show)
+pub struct OnConflict {
+    pub columns: Vec<str> = [],
+    pub do_nothing: bool = false,
+    pub update_columns: Vec<str> = [],
+    pub update_values: Vec<Assignment> = [],
+    pub target_where: Option<Cond> = .None,
+    pub action_where: Option<Cond> = .None,
+}
+
+/// One `column = expr` assignment (UPDATE SET, on-conflict
+/// update values).
+@derive(std.Eq, std.Show)
+pub struct Assignment {
+    pub column: str,
+    pub expr: Expr,
+}
+
+/// An INSERT statement builder, mirroring Rust
+/// `InsertStatement`.
+@derive(std.Eq, std.Show)
+pub struct Insert {
+    pub table: Vec<str> = [],
+    pub columns: Vec<str> = [],
+    pub rows: Vec<Vec<Expr>> = [],
+    pub select: Option<Select> = .None,
+    pub on_conflict: Option<OnConflict> = .None,
+    pub returning: Returning = .None,
+}
+
+/// An UPDATE statement builder, mirroring Rust
+/// `UpdateStatement`.
+@derive(std.Eq, std.Show)
+pub struct Update {
+    pub table: Vec<str> = [],
+    pub values: Vec<Assignment> = [],
+    pub from: Vec<TableRef> = [],
+    pub where_: Option<Cond> = .None,
+    pub order_by: Vec<OrderExpr> = [],
+    pub limit: Option<u64> = .None,
+    pub returning: Returning = .None,
+}
+
+/// A DELETE statement builder, mirroring Rust
+/// `DeleteStatement`.
+@derive(std.Eq, std.Show)
+pub struct Delete {
+    pub table: Vec<str> = [],
+    pub where_: Option<Cond> = .None,
+    pub order_by: Vec<OrderExpr> = [],
+    pub limit: Option<u64> = .None,
+    pub returning: Returning = .None,
+}
+
+// ----------------------------------------------------------------
+// Value helpers
+// ----------------------------------------------------------------
+
+/// `Value.Null`.
+pub fn null() -> Value {
+    .Null
+}
+
+/// A boolean bound value.
+pub fn bool_value(v: bool) -> Value {
+    .Bool(v)
+}
+
+/// A signed integer bound value.
+pub fn int_value(v: i64) -> Value {
+    .Int(v)
+}
+
+/// An unsigned integer bound value.
+pub fn uint_value(v: u64) -> Value {
+    .UInt(v)
+}
+
+/// A floating point bound value.
+pub fn float_value(v: f64) -> Value {
+    .Float(v)
+}
+
+/// A text bound value.
+pub fn text_value(v: str) -> Value {
+    .Text(v.clone())
+}
+
+/// A bytes bound value.
+pub fn bytes_value(v: Vec<u8>) -> Value {
+    .Bytes(v.clone())
+}
+
+/// A JSON-text bound value.
+pub fn json_value(v: str) -> Value {
+    .Json(v.clone())
+}
+
+// ----------------------------------------------------------------
+// Expr constructors
+// ----------------------------------------------------------------
+
+/// `*`, mirroring Rust `Asterisk`.
+pub fn asterisk() -> Expr {
+    .Asterisk
+}
+
+/// A column reference, mirroring Rust `Expr::col`. The name is
+/// one identifier, quoted whole even if it contains a dot.
+pub fn col(name: str) -> Expr {
+    .Column { table: .None, name: name.clone() }
+}
+
+/// A table-qualified column: `"table"."name"`, mirroring Rust
+/// `Expr::col((table, name))`. Name `*` renders `"table".*`.
+pub fn col2(table: str, name: str) -> Expr {
+    .Column { table: .Some(table.clone()), name: name.clone() }
+}
+
+/// A bound value expression, mirroring Rust `Expr::value`.
+pub fn value(v: Value) -> Expr {
+    .Value(v.clone())
+}
+
+/// An integer literal/bound value expression.
+pub fn int(v: i64) -> Expr {
+    .Value(.Int(v))
+}
+
+/// A text literal/bound value expression.
+pub fn text(v: str) -> Expr {
+    .Value(.Text(v.clone()))
+}
+
+/// `EXISTS (SELECT ...)`, mirroring Rust `Expr::exists`.
+pub fn exists(query: Select) -> Expr {
+    .Exists(query.clone())
+}
+
+/// A scalar subquery expression `(SELECT ...)`.
+pub fn subquery(query: Select) -> Expr {
+    .Subquery(query.clone())
+}
+
+/// Start a CASE expression with one WHEN arm, mirroring Rust
+/// `Expr::case`. Add arms with `Expr.case_when`, finish with
+/// `Expr.case_else`.
+pub fn case(condition: Cond, result: Expr) -> Expr {
+    .Case {
+        whens: [CaseWhen { condition: condition.clone(), result: result.clone() }],
+        else_: .None,
+    }
+}
+
+/// A function call by name, mirroring Rust `Func::cust`.
+/// The name is written exactly as given.
+pub fn func(name: str, args: Vec<Expr>) -> Expr {
+    .Func { name: name.clone(), args: args.clone(), distinct: false }
+}
+
+/// `COUNT(expr)`, mirroring Rust `Func::count`.
+pub fn count(expr: Expr) -> Expr {
+    .Func { name: "COUNT", args: [expr.clone()], distinct: false }
+}
+
+/// `COUNT(DISTINCT expr)`, mirroring Rust
+/// `Func::count_distinct`.
+pub fn count_distinct(expr: Expr) -> Expr {
+    .Func { name: "COUNT", args: [expr.clone()], distinct: true }
+}
+
+/// `LOWER(expr)`.
+pub fn lower(expr: Expr) -> Expr {
+    .Func { name: "LOWER", args: [expr.clone()], distinct: false }
+}
+
+/// `UPPER(expr)`.
+pub fn upper(expr: Expr) -> Expr {
+    .Func { name: "UPPER", args: [expr.clone()], distinct: false }
+}
+
+/// Character length: `CHAR_LENGTH` on Postgres/MySQL,
+/// `LENGTH` on SQLite, like Rust `Func::char_length`.
+pub fn char_length(expr: Expr) -> Expr {
+    .Func { name: "CHAR_LENGTH", args: [expr.clone()], distinct: false }
+}
+
+/// `COALESCE(a, b, ...)` on every dialect.
+pub fn coalesce(args: Vec<Expr>) -> Expr {
+    .Func { name: "COALESCE", args: args.clone(), distinct: false }
+}
+
+// ----------------------------------------------------------------
+// Expr methods
+// ----------------------------------------------------------------
+
+fn binary(left: Expr, op: BinOp, right: Expr) -> Expr {
+    .Binary { left: left.clone(), op: op, right: right.clone() }
+}
+
+/// `expr = value`, mirroring Rust `eq`.
+pub fn Expr.eq(e: Expr, v: Value) -> Expr {
+    binary(e, .Eq, .Value(v.clone()))
+}
+
+/// `expr = other`, mirroring Rust `equals`.
+pub fn Expr.equals(e: Expr, other: Expr) -> Expr {
+    binary(e, .Eq, other)
+}
+
+/// `expr <> value`.
+pub fn Expr.ne(e: Expr, v: Value) -> Expr {
+    binary(e, .Ne, .Value(v.clone()))
+}
+
+/// `expr <> other`.
+pub fn Expr.not_equals(e: Expr, other: Expr) -> Expr {
+    binary(e, .Ne, other)
+}
+
+/// `expr > value`.
+pub fn Expr.gt(e: Expr, v: Value) -> Expr {
+    binary(e, .Gt, .Value(v.clone()))
+}
+
+/// `expr > other`.
+pub fn Expr.gt_expr(e: Expr, other: Expr) -> Expr {
+    binary(e, .Gt, other)
+}
+
+/// `expr < value`.
+pub fn Expr.lt(e: Expr, v: Value) -> Expr {
+    binary(e, .Lt, .Value(v.clone()))
+}
+
+/// `expr < other`.
+pub fn Expr.lt_expr(e: Expr, other: Expr) -> Expr {
+    binary(e, .Lt, other)
+}
+
+/// `expr >= value`.
+pub fn Expr.gte(e: Expr, v: Value) -> Expr {
+    binary(e, .Gte, .Value(v.clone()))
+}
+
+/// `expr >= other`.
+pub fn Expr.gte_expr(e: Expr, other: Expr) -> Expr {
+    binary(e, .Gte, other)
+}
+
+/// `expr <= value`.
+pub fn Expr.lte(e: Expr, v: Value) -> Expr {
+    binary(e, .Lte, .Value(v.clone()))
+}
+
+/// `expr <= other`.
+pub fn Expr.lte_expr(e: Expr, other: Expr) -> Expr {
+    binary(e, .Lte, other)
+}
+
+/// `expr LIKE pattern`.
+pub fn Expr.like(e: Expr, pattern: Value) -> Expr {
+    binary(e, .Like, .Value(pattern.clone()))
+}
+
+/// `expr NOT LIKE pattern`.
+pub fn Expr.not_like(e: Expr, pattern: Value) -> Expr {
+    binary(e, .NotLike, .Value(pattern.clone()))
+}
+
+/// `expr BETWEEN low AND high`.
+pub fn Expr.between(e: Expr, low: Value, high: Value) -> Expr {
+    .Between {
+        expr: e.clone(),
+        low: .Value(low.clone()),
+        high: .Value(high.clone()),
+        negated: false,
+    }
+}
+
+/// `expr NOT BETWEEN low AND high`.
+pub fn Expr.not_between(e: Expr, low: Value, high: Value) -> Expr {
+    .Between {
+        expr: e.clone(),
+        low: .Value(low.clone()),
+        high: .Value(high.clone()),
+        negated: true,
+    }
+}
+
+/// `expr BETWEEN low_expr AND high_expr`.
+pub fn Expr.between_expr(e: Expr, low: Expr, high: Expr) -> Expr {
+    .Between { expr: e.clone(), low: low.clone(), high: high.clone(), negated: false }
+}
+
+/// `expr IN (v, ...)`. An empty list renders `1 = 2`, exactly
+/// like Rust.
+pub fn Expr.is_in(e: Expr, values: Vec<Value>) -> Expr {
+    .InList { expr: e.clone(), values: values.clone(), negated: false }
+}
+
+/// `expr NOT IN (v, ...)`. An empty list renders `1 = 1`.
+pub fn Expr.is_not_in(e: Expr, values: Vec<Value>) -> Expr {
+    .InList { expr: e.clone(), values: values.clone(), negated: true }
+}
+
+/// `expr IN (SELECT ...)`.
+pub fn Expr.in_subquery(e: Expr, query: Select) -> Expr {
+    .InSubquery { expr: e.clone(), query: query.clone(), negated: false }
+}
+
+/// `expr NOT IN (SELECT ...)`.
+pub fn Expr.not_in_subquery(e: Expr, query: Select) -> Expr {
+    .InSubquery { expr: e.clone(), query: query.clone(), negated: true }
+}
+
+/// `expr IS NULL`.
+pub fn Expr.is_null(e: Expr) -> Expr {
+    .IsNull { expr: e.clone(), negated: false }
+}
+
+/// `expr IS NOT NULL`.
+pub fn Expr.is_not_null(e: Expr) -> Expr {
+    .IsNull { expr: e.clone(), negated: true }
+}
+
+/// `expr AND other`.
+pub fn Expr.and(e: Expr, other: Expr) -> Expr {
+    binary(e, .And, other)
+}
+
+/// `expr OR other`.
+pub fn Expr.or(e: Expr, other: Expr) -> Expr {
+    binary(e, .Or, other)
+}
+
+/// `NOT expr`.
+pub fn Expr.not(e: Expr) -> Expr {
+    .Not(e.clone())
+}
+
+/// `expr + other`.
+pub fn Expr.add(e: Expr, other: Expr) -> Expr {
+    binary(e, .Add, other)
+}
+
+/// `expr + n`.
+pub fn Expr.add_int(e: Expr, n: i64) -> Expr {
+    binary(e, .Add, .Value(.Int(n)))
+}
+
+/// `expr - other`.
+pub fn Expr.sub(e: Expr, other: Expr) -> Expr {
+    binary(e, .Sub, other)
+}
+
+/// `expr - n`.
+pub fn Expr.sub_int(e: Expr, n: i64) -> Expr {
+    binary(e, .Sub, .Value(.Int(n)))
+}
+
+/// `expr * other`.
+pub fn Expr.mul(e: Expr, other: Expr) -> Expr {
+    binary(e, .Mul, other)
+}
+
+/// `expr * n`.
+pub fn Expr.mul_int(e: Expr, n: i64) -> Expr {
+    binary(e, .Mul, .Value(.Int(n)))
+}
+
+/// `expr / other`.
+pub fn Expr.div(e: Expr, other: Expr) -> Expr {
+    binary(e, .Div, other)
+}
+
+/// `expr / n`.
+pub fn Expr.div_int(e: Expr, n: i64) -> Expr {
+    binary(e, .Div, .Value(.Int(n)))
+}
+
+/// `expr % other`.
+pub fn Expr.modulo(e: Expr, other: Expr) -> Expr {
+    binary(e, .Mod, other)
+}
+
+/// `MAX(expr)`.
+pub fn Expr.max(e: Expr) -> Expr {
+    .Func { name: "MAX", args: [e.clone()], distinct: false }
+}
+
+/// `MIN(expr)`.
+pub fn Expr.min(e: Expr) -> Expr {
+    .Func { name: "MIN", args: [e.clone()], distinct: false }
+}
+
+/// `SUM(expr)`.
+pub fn Expr.sum(e: Expr) -> Expr {
+    .Func { name: "SUM", args: [e.clone()], distinct: false }
+}
+
+/// `AVG(expr)`.
+pub fn Expr.avg(e: Expr) -> Expr {
+    .Func { name: "AVG", args: [e.clone()], distinct: false }
+}
+
+/// Null-coalescing with a fallback value: `COALESCE` on
+/// Postgres, `IFNULL` on MySQL/SQLite, like Rust `if_null`.
+pub fn Expr.if_null(e: Expr, fallback: Value) -> Expr {
+    .Func { name: "IF_NULL", args: [e.clone(), .Value(fallback.clone())], distinct: false }
+}
+
+/// `CAST(expr AS type_name)`. The type name is written as
+/// given, like Rust `cast_as`.
+pub fn Expr.cast_as(e: Expr, type_name: str) -> Expr {
+    .Cast { expr: e.clone(), type_name: type_name.clone() }
+}
+
+/// Add a WHEN arm to a CASE expression. On a non-CASE
+/// expression this returns it unchanged.
+pub fn Expr.case_when(move e: Expr, condition: Cond, result: Expr) -> Expr {
+    match e {
+        .Case { whens, else_ } => {
+            let arms = whens.clone()
+            arms.push(CaseWhen { condition: condition.clone(), result: result.clone() })
+            .Case { whens: arms, else_: else_.clone() }
+        },
+        _ => e.clone(),
+    }
+}
+
+/// Set the ELSE arm of a CASE expression, mirroring Rust
+/// `finally`. On a non-CASE expression this returns it
+/// unchanged.
+pub fn Expr.case_else(move e: Expr, result: Expr) -> Expr {
+    match e {
+        .Case { whens, else_ } => .Case { whens: whens.clone(), else_: .Some(result.clone()) },
+        _ => e.clone(),
+    }
+}
+
+// ----------------------------------------------------------------
+// Cond constructors
+// ----------------------------------------------------------------
+
+/// An AND condition group, mirroring Rust `Cond::all`.
+pub fn Cond.all() -> Cond {
+    Cond { any: false, negated: false, items: [] }
+}
+
+/// An OR condition group, mirroring Rust `Cond::any`.
+pub fn Cond.any() -> Cond {
+    Cond { any: true, negated: false, items: [] }
+}
+
+/// Add an expression to the group.
+pub fn Cond.add(move c: Cond, e: Expr) -> Cond {
+    c.items.push(.Expr(e.clone()))
+    c
+}
+
+/// Add a nested group; a group of the other kind renders
+/// parenthesized.
+pub fn Cond.add_cond(move c: Cond, other: Cond) -> Cond {
+    c.items.push(.Nested(other.clone()))
+    c
+}
+
+/// Negate the group: `NOT ...`.
+pub fn Cond.not(move c: Cond) -> Cond {
+    c.negated = true
+    c
+}
+
+// ----------------------------------------------------------------
+// Statement constructors, mirroring Rust `Query::select` etc.
+// ----------------------------------------------------------------
+
+/// Start a SELECT, mirroring Rust `Query::select`.
+pub fn select() -> Select {
+    Select {}
+}
+
+/// Start an INSERT, mirroring Rust `Query::insert`.
+pub fn insert() -> Insert {
+    Insert {}
+}
+
+/// Start an UPDATE, mirroring Rust `Query::update`.
+pub fn update() -> Update {
+    Update {}
+}
+
+/// Start a DELETE, mirroring Rust `Query::delete`.
+pub fn delete() -> Delete {
+    Delete {}
+}
+
+fn table_ref(name: str) -> TableRef {
+    .Table { parts: [name.clone()], alias: .None }
+}
+
+fn add_where(existing: Option<Cond>, e: Expr) -> Option<Cond> {
+    match existing {
+        .Some(c) => {
+            if c.any && !c.negated {
+                // AND-ing onto an OR group wraps it, so the
+                // written meaning survives.
+                .Some(Cond.all().add_cond(c).add(e))
+            } else {
+                let out = c.clone()
+                out.items.push(.Expr(e.clone()))
+                .Some(out)
+            }
+        },
+        .None => .Some(Cond.all().add(e)),
+    }
+}
+
+fn add_cond_where(existing: Option<Cond>, c: Cond) -> Option<Cond> {
+    match existing {
+        .Some(old) => .Some(Cond.all().add_cond(old).add_cond(c)),
+        .None => .Some(c.clone()),
+    }
+}
+
+// ----------------------------------------------------------------
+// Select builder
+// ----------------------------------------------------------------
+
+/// Select one column.
+pub fn Select.column(move q: Select, name: str) -> Select {
+    q.selects.push(SelectExpr { expr: col(name), alias: .None })
+    q
+}
+
+/// Select several columns.
+pub fn Select.columns(move q: Select, names: Vec<str>) -> Select {
+    for i in 0..names.len() {
+        q.selects.push(SelectExpr { expr: col(names[i].clone()), alias: .None })
+    }
+    q
+}
+
+/// Select a table-qualified column: `"table"."name"`.
+pub fn Select.column2(move q: Select, table: str, name: str) -> Select {
+    q.selects.push(SelectExpr { expr: col2(table, name), alias: .None })
+    q
+}
+
+/// Select `*`.
+pub fn Select.asterisk(move q: Select) -> Select {
+    q.selects.push(SelectExpr { expr: .Asterisk, alias: .None })
+    q
+}
+
+/// Select an expression.
+pub fn Select.expr(move q: Select, e: Expr) -> Select {
+    q.selects.push(SelectExpr { expr: e.clone(), alias: .None })
+    q
+}
+
+/// Select an expression with an alias: `expr AS "alias"`.
+pub fn Select.expr_as(move q: Select, e: Expr, alias: str) -> Select {
+    q.selects.push(SelectExpr { expr: e.clone(), alias: .Some(alias.clone()) })
+    q
+}
+
+/// Select several expressions.
+pub fn Select.exprs(move q: Select, exprs: Vec<Expr>) -> Select {
+    for i in 0..exprs.len() {
+        q.selects.push(SelectExpr { expr: exprs[i].clone(), alias: .None })
+    }
+    q
+}
+
+/// `SELECT DISTINCT`.
+pub fn Select.distinct(move q: Select) -> Select {
+    q.distinct = true
+    q
+}
+
+/// `SELECT DISTINCT ON (cols)` on Postgres. MySQL/SQLite
+/// drop it (leaving Rust's double space), like Rust.
+pub fn Select.distinct_on(move q: Select, cols: Vec<str>) -> Select {
+    q.distinct_on = cols.clone()
+    q
+}
+
+/// `FROM table`.
+pub fn Select.from(move q: Select, table: str) -> Select {
+    q.from.push(table_ref(table))
+    q
+}
+
+/// `FROM table AS alias`.
+pub fn Select.from_as(move q: Select, table: str, alias: str) -> Select {
+    q.from.push(.Table { parts: [table.clone()], alias: .Some(alias.clone()) })
+    q
+}
+
+/// `FROM schema.table`.
+pub fn Select.from_schema(move q: Select, schema: str, table: str) -> Select {
+    q.from.push(.Table { parts: [schema.clone(), table.clone()], alias: .None })
+    q
+}
+
+/// `FROM (SELECT ...) AS alias`.
+pub fn Select.from_subquery(move q: Select, query: Select, alias: str) -> Select {
+    q.from.push(.Subquery { query: query.clone(), alias: alias.clone() })
+    q
+}
+
+/// A JOIN with an ON condition. FULL OUTER JOIN fails to
+/// build on MySQL, where Rust panics.
+pub fn Select.join(move q: Select, kind: JoinType, table: str, on: Expr) -> Select {
+    q.joins.push(Join { kind: kind, table: table_ref(table), on: .Some(Cond.all().add(on)) })
+    q
+}
+
+/// A JOIN to an aliased table.
+pub fn Select.join_as(move q: Select, kind: JoinType, table: str, alias: str, on: Expr) -> Select {
+    q.joins.push(Join {
+        kind: kind,
+        table: .Table { parts: [table.clone()], alias: .Some(alias.clone()) },
+        on: .Some(Cond.all().add(on)),
+    })
+    q
+}
+
+/// `INNER JOIN table ON ...`.
+pub fn Select.inner_join(move q: Select, table: str, on: Expr) -> Select {
+    q.join(.InnerJoin, table, on)
+}
+
+/// `LEFT JOIN table ON ...`.
+pub fn Select.left_join(move q: Select, table: str, on: Expr) -> Select {
+    q.join(.LeftJoin, table, on)
+}
+
+/// `RIGHT JOIN table ON ...`.
+pub fn Select.right_join(move q: Select, table: str, on: Expr) -> Select {
+    q.join(.RightJoin, table, on)
+}
+
+/// `FULL OUTER JOIN table ON ...` (Postgres/SQLite; building
+/// for MySQL fails with `Error.Unsupported`).
+pub fn Select.full_outer_join(move q: Select, table: str, on: Expr) -> Select {
+    q.join(.FullOuterJoin, table, on)
+}
+
+/// `CROSS JOIN table`.
+pub fn Select.cross_join(move q: Select, table: str) -> Select {
+    q.joins.push(Join { kind: .CrossJoin, table: table_ref(table), on: .None })
+    q
+}
+
+/// Add an AND-ed WHERE condition.
+pub fn Select.and_where(move q: Select, e: Expr) -> Select {
+    q.where_ = add_where(q.where_, e)
+    q
+}
+
+/// Set/add a WHERE condition group (`Cond.all`/`Cond.any`).
+pub fn Select.cond_where(move q: Select, c: Cond) -> Select {
+    q.where_ = add_cond_where(q.where_, c)
+    q
+}
+
+/// `GROUP BY column`.
+pub fn Select.group_by_col(move q: Select, name: str) -> Select {
+    q.group_by.push(col(name))
+    q
+}
+
+/// `GROUP BY col, ...`.
+pub fn Select.group_by_cols(move q: Select, names: Vec<str>) -> Select {
+    for i in 0..names.len() {
+        q.group_by.push(col(names[i].clone()))
+    }
+    q
+}
+
+/// `GROUP BY expr`.
+pub fn Select.group_by_expr(move q: Select, e: Expr) -> Select {
+    q.group_by.push(e.clone())
+    q
+}
+
+/// Add an AND-ed HAVING condition.
+pub fn Select.and_having(move q: Select, e: Expr) -> Select {
+    q.having = add_where(q.having, e)
+    q
+}
+
+/// Set/add a HAVING condition group.
+pub fn Select.cond_having(move q: Select, c: Cond) -> Select {
+    q.having = add_cond_where(q.having, c)
+    q
+}
+
+/// `ORDER BY column ASC|DESC`.
+pub fn Select.order_by(move q: Select, name: str, order: Order) -> Select {
+    q.order_by.push(OrderExpr { expr: col(name), order: order, nulls: .None })
+    q
+}
+
+/// `ORDER BY expr ASC|DESC`.
+pub fn Select.order_by_expr(move q: Select, e: Expr, order: Order) -> Select {
+    q.order_by.push(OrderExpr { expr: e.clone(), order: order, nulls: .None })
+    q
+}
+
+/// `ORDER BY column ASC|DESC NULLS FIRST|LAST` (emulated on
+/// MySQL, like Rust).
+pub fn Select.order_by_with_nulls(
+    move q: Select,
+    name: str,
+    order: Order,
+    nulls: NullOrdering,
+) -> Select {
+    q.order_by.push(OrderExpr { expr: col(name), order: order, nulls: .Some(nulls) })
+    q
+}
+
+/// `LIMIT n`. Bound as a value in `build`, like Rust.
+pub fn Select.limit(move q: Select, n: u64) -> Select {
+    q.limit = .Some(n)
+    q
+}
+
+/// `OFFSET n`. Bound as a value in `build`, like Rust.
+pub fn Select.offset(move q: Select, n: u64) -> Select {
+    q.offset = .Some(n)
+    q
+}
+
+/// Add a UNION/INTERSECT/EXCEPT arm. ORDER BY/LIMIT/OFFSET
+/// render after all arms, like Rust.
+pub fn Select.union(move q: Select, kind: UnionType, query: Select) -> Select {
+    q.unions.push(UnionClause { kind: kind, query: query.clone() })
+    q
+}
+
+/// Add a common table expression: `WITH name AS (SELECT ...)`.
+pub fn Select.with_cte(move q: Select, name: str, query: Select) -> Select {
+    q.ctes.push(Cte { name: name.clone(), columns: [], query: query.clone() })
+    q
+}
+
+/// Add a CTE with named columns:
+/// `WITH name (cols) AS (SELECT ...)`.
+pub fn Select.with_cte_cols(move q: Select, name: str, cols: Vec<str>, query: Select) -> Select {
+    q.ctes.push(Cte { name: name.clone(), columns: cols.clone(), query: query.clone() })
+    q
+}
+
+/// `WITH RECURSIVE ...`.
+pub fn Select.recursive(move q: Select, on: bool) -> Select {
+    q.recursive = on
+    q
+}
+
+/// Row lock: `FOR UPDATE` / `FOR SHARE` (dropped on SQLite,
+/// like Rust).
+pub fn Select.lock(move q: Select, kind: LockType) -> Select {
+    q.lock = .Some(kind)
+    q
+}
+
+/// `FOR UPDATE`.
+pub fn Select.lock_exclusive(move q: Select) -> Select {
+    q.lock(.Update)
+}
+
+/// `FOR SHARE`.
+pub fn Select.lock_shared(move q: Select) -> Select {
+    q.lock(.Share)
+}
+
+// ----------------------------------------------------------------
+// OnConflict builder
+// ----------------------------------------------------------------
+
+/// Conflict target: one column.
+pub fn OnConflict.column(name: str) -> OnConflict {
+    OnConflict { columns: [name.clone()] }
+}
+
+/// Conflict target: several columns.
+pub fn OnConflict.columns(names: Vec<str>) -> OnConflict {
+    OnConflict { columns: names.clone() }
+}
+
+/// `DO NOTHING` (MySQL: `ON DUPLICATE KEY IGNORE`).
+pub fn OnConflict.do_nothing(move c: OnConflict) -> OnConflict {
+    c.do_nothing = true
+    c
+}
+
+/// On conflict, update this column from the proposed row
+/// (`excluded.col` / `VALUES(col)`).
+pub fn OnConflict.update_column(move c: OnConflict, name: str) -> OnConflict {
+    c.update_columns.push(name.clone())
+    c
+}
+
+/// On conflict, update these columns from the proposed row.
+pub fn OnConflict.update_columns(move c: OnConflict, names: Vec<str>) -> OnConflict {
+    for i in 0..names.len() {
+        c.update_columns.push(names[i].clone())
+    }
+    c
+}
+
+/// On conflict, set a column to an expression/value.
+pub fn OnConflict.value(move c: OnConflict, name: str, e: Expr) -> OnConflict {
+    c.update_values.push(Assignment { column: name.clone(), expr: e.clone() })
+    c
+}
+
+/// `WHERE ...` on the conflict target (Postgres/SQLite;
+/// dropped on MySQL, like Rust).
+pub fn OnConflict.target_and_where(move c: OnConflict, e: Expr) -> OnConflict {
+    c.target_where = add_where(c.target_where, e)
+    c
+}
+
+/// `WHERE ...` on the conflict action (Postgres/SQLite;
+/// dropped on MySQL, like Rust).
+pub fn OnConflict.action_and_where(move c: OnConflict, e: Expr) -> OnConflict {
+    c.action_where = add_where(c.action_where, e)
+    c
+}
+
+// ----------------------------------------------------------------
+// Insert builder
+// ----------------------------------------------------------------
+
+/// `INSERT INTO table`.
+pub fn Insert.into_table(move q: Insert, table: str) -> Insert {
+    q.table = [table.clone()]
+    q
+}
+
+/// `INSERT INTO schema.table`.
+pub fn Insert.into_schema_table(move q: Insert, schema: str, table: str) -> Insert {
+    q.table = [schema.clone(), table.clone()]
+    q
+}
+
+/// The column list.
+pub fn Insert.columns(move q: Insert, names: Vec<str>) -> Insert {
+    q.columns = names.clone()
+    q
+}
+
+/// Add one column to the column list.
+pub fn Insert.column(move q: Insert, name: str) -> Insert {
+    q.columns.push(name.clone())
+    q
+}
+
+/// Add one VALUES row. Fails with `Error.ValuesMismatch`
+/// when the count differs from the column count, mirroring
+/// Rust `values` (whose `values_panic` panics instead).
+pub fn Insert.values(move q: Insert, row: Vec<Expr>) -> Insert fails { Error } {
+    if row.len() != q.columns.len() {
+        fail .ValuesMismatch { expected: q.columns.len(), got: row.len() }
+    }
+    q.rows.push(row.clone())
+    q
+}
+
+/// `INSERT INTO ... SELECT ...`.
+pub fn Insert.select_from(move q: Insert, query: Select) -> Insert {
+    q.select = .Some(query.clone())
+    q
+}
+
+/// Attach an ON CONFLICT / ON DUPLICATE KEY clause.
+pub fn Insert.on_conflict(move q: Insert, conflict: OnConflict) -> Insert {
+    q.on_conflict = .Some(conflict.clone())
+    q
+}
+
+/// `RETURNING column` (dropped on MySQL, like Rust).
+/// Calling again replaces the clause, like Rust.
+pub fn Insert.returning_col(move q: Insert, name: str) -> Insert {
+    q.returning = .Columns([name.clone()])
+    q
+}
+
+/// `RETURNING *` (dropped on MySQL, like Rust).
+pub fn Insert.returning_all(move q: Insert) -> Insert {
+    q.returning = .All
+    q
+}
+
+// ----------------------------------------------------------------
+// Update builder
+// ----------------------------------------------------------------
+
+/// `UPDATE table`.
+pub fn Update.table(move q: Update, table: str) -> Update {
+    q.table = [table.clone()]
+    q
+}
+
+/// `SET column = expr`.
+pub fn Update.value(move q: Update, name: str, e: Expr) -> Update {
+    q.values.push(Assignment { column: name.clone(), expr: e.clone() })
+    q
+}
+
+/// Several `SET` assignments at once.
+pub fn Update.values(move q: Update, assignments: Vec<Assignment>) -> Update {
+    for i in 0..assignments.len() {
+        q.values.push(assignments[i].clone())
+    }
+    q
+}
+
+/// `FROM table` (Postgres/SQLite). On MySQL this renders as
+/// a JOIN whose ON is the WHERE clause and SET columns become
+/// table-qualified, exactly like Rust.
+pub fn Update.from(move q: Update, table: str) -> Update {
+    q.from.push(table_ref(table))
+    q
+}
+
+/// Add an AND-ed WHERE condition.
+pub fn Update.and_where(move q: Update, e: Expr) -> Update {
+    q.where_ = add_where(q.where_, e)
+    q
+}
+
+/// Set/add a WHERE condition group.
+pub fn Update.cond_where(move q: Update, c: Cond) -> Update {
+    q.where_ = add_cond_where(q.where_, c)
+    q
+}
+
+/// `ORDER BY column ASC|DESC`.
+pub fn Update.order_by(move q: Update, name: str, order: Order) -> Update {
+    q.order_by.push(OrderExpr { expr: col(name), order: order, nulls: .None })
+    q
+}
+
+/// `LIMIT n`.
+pub fn Update.limit(move q: Update, n: u64) -> Update {
+    q.limit = .Some(n)
+    q
+}
+
+/// `RETURNING column` (dropped on MySQL, like Rust).
+pub fn Update.returning_col(move q: Update, name: str) -> Update {
+    q.returning = .Columns([name.clone()])
+    q
+}
+
+/// `RETURNING *` (dropped on MySQL, like Rust).
+pub fn Update.returning_all(move q: Update) -> Update {
+    q.returning = .All
+    q
+}
+
+// ----------------------------------------------------------------
+// Delete builder
+// ----------------------------------------------------------------
+
+/// `DELETE FROM table`.
+pub fn Delete.from_table(move q: Delete, table: str) -> Delete {
+    q.table = [table.clone()]
+    q
+}
+
+/// Add an AND-ed WHERE condition.
+pub fn Delete.and_where(move q: Delete, e: Expr) -> Delete {
+    q.where_ = add_where(q.where_, e)
+    q
+}
+
+/// Set/add a WHERE condition group.
+pub fn Delete.cond_where(move q: Delete, c: Cond) -> Delete {
+    q.where_ = add_cond_where(q.where_, c)
+    q
+}
+
+/// `ORDER BY column ASC|DESC`.
+pub fn Delete.order_by(move q: Delete, name: str, order: Order) -> Delete {
+    q.order_by.push(OrderExpr { expr: col(name), order: order, nulls: .None })
+    q
+}
+
+/// `LIMIT n`.
+pub fn Delete.limit(move q: Delete, n: u64) -> Delete {
+    q.limit = .Some(n)
+    q
+}
+
+/// `RETURNING column` (dropped on MySQL, like Rust).
+pub fn Delete.returning_col(move q: Delete, name: str) -> Delete {
+    q.returning = .Columns([name.clone()])
+    q
+}
+
+/// `RETURNING *` (dropped on MySQL, like Rust).
+pub fn Delete.returning_all(move q: Delete) -> Delete {
+    q.returning = .All
+    q
+}
+
+// ----------------------------------------------------------------
+// Rendering
+// ----------------------------------------------------------------
+
+priv struct Writer {
+    dialect: Dialect,
+    inline: bool,
+    sql: str = "",
+    values: Vec<Value> = [],
+}
+
+fn Writer.write(mut w: Writer, s: str) {
+    w.sql.push(s)
+}
+
+fn quote_char(d: Dialect) -> str {
+    match d {
+        .MySql => "`",
+        _ => "\"",
+    }
+}
+
+fn write_ident(mut w: Writer, name: str) {
+    let q = quote_char(w.dialect)
+    w.write(q)
+    w.write(name.replace(q, "${q}${q}"))
+    w.write(q)
+}
+
+fn write_parts(mut w: Writer, parts: Vec<str>) {
+    for i in 0..parts.len() {
+        if i > 0 { w.write(".") }
+        write_ident(mut w, parts[i].clone())
+    }
+}
+
+fn float_text(f: f64) -> str {
+    // Rust f64 Display: 2.0 prints "2", 1.5 prints "1.5".
+    if f == f.trunc() && f < 9007199254740992.0 && f > -9007199254740992.0 {
+        "${f.to_i64()}"
+    } else {
+        "${f}"
+    }
+}
+
+fn hex_byte(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    let out = digits[hi..hi + 1].clone()
+    out.push(digits[lo..lo + 1])
+    out
+}
+
+fn pg_needs_escape(s: str) -> bool {
+    for c in s.chars() {
+        let cp = c.to_u64()
+        if cp < 32 || cp == 127 || cp == 39 || cp == 92 {
+            return true
+        }
+    }
+    false
+}
+
+fn write_string_literal(mut w: Writer, s: str) {
+    match w.dialect {
+        .Postgres => {
+            if pg_needs_escape(s) {
+                let body = s
+                    .replace("\\", "\\\\")
+                    .replace("'", "\\'")
+                    .replace("\u{8}", "\\b")
+                    .replace("\u{c}", "\\f")
+                    .replace("\n", "\\n")
+                    .replace("\r", "\\r")
+                    .replace("\t", "\\t")
+                    .replace("\u{0}", "\\0")
+                w.write("E'")
+                w.write(body)
+                w.write("'")
+            } else {
+                w.write("'")
+                w.write(s)
+                w.write("'")
+            }
+        },
+        .MySql => {
+            let body = s
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("'", "\\'")
+                .replace("\u{0}", "\\0")
+                .replace("\u{8}", "\\b")
+                .replace("\t", "\\t")
+                .replace("\u{1a}", "\\z")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+            w.write("'")
+            w.write(body)
+            w.write("'")
+        },
+        .Sqlite => {
+            w.write("'")
+            w.write(s.replace("'", "''"))
+            w.write("'")
+        },
+    }
+}
+
+fn write_value_inline(mut w: Writer, v: Value) {
+    match v {
+        .Null => w.write("NULL"),
+        .Bool(b) => w.write(if b { "TRUE" } else { "FALSE" }),
+        .Int(n) => w.write("${n}"),
+        .UInt(n) => w.write("${n}"),
+        .Float(f) => w.write(float_text(f)),
+        .Text(s) => write_string_literal(mut w, s),
+        .Json(s) => write_string_literal(mut w, s),
+        .Bytes(bytes) => {
+            match w.dialect {
+                .Postgres => w.write("'\\x"),
+                _ => w.write("x'"),
+            }
+            for i in 0..bytes.len() {
+                w.write(hex_byte(bytes[i]))
+            }
+            w.write("'")
+        },
+    }
+}
+
+fn write_value(mut w: Writer, v: Value) {
+    if w.inline {
+        write_value_inline(mut w, v)
+    } else {
+        w.values.push(v.clone())
+        match w.dialect {
+            .Postgres => { w.write("$"); w.write("${w.values.len()}") },
+            _ => w.write("?"),
+        }
+    }
+}
+
+fn bin_op_text(op: BinOp) -> str {
+    match op {
+        .Eq => "=",
+        .Ne => "<>",
+        .Gt => ">",
+        .Lt => "<",
+        .Gte => ">=",
+        .Lte => "<=",
+        .Like => "LIKE",
+        .NotLike => "NOT LIKE",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .And => "AND",
+        .Or => "OR",
+    }
+}
+
+fn bin_op_precedence(op: BinOp) -> u64 {
+    match op {
+        .Or => 1,
+        .And => 2,
+        .Eq | .Ne | .Gt | .Lt | .Gte | .Lte | .Like | .NotLike => 3,
+        .Add | .Sub => 4,
+        .Mul | .Div | .Mod => 5,
+    }
+}
+
+fn expr_bin_op(e: Expr) -> Option<BinOp> {
+    match e {
+        .Binary { left, op, right } => .Some(op),
+        _ => .None,
+    }
+}
+
+fn write_binary_child(mut w: Writer, child: Expr, parent: BinOp, is_left: bool) fails { Error } {
+    let paren = match expr_bin_op(child) {
+        .Some(child_op) => {
+            if bin_op_precedence(child_op) > bin_op_precedence(parent) {
+                false
+            } else if is_left && child_op == parent {
+                // Left-associative same operator: a AND b AND c,
+                // a + b + c need no parentheses on the left.
+                match parent {
+                    .And | .Or | .Add | .Mul => false,
+                    _ => true,
+                }
+            } else {
+                true
+            }
+        },
+        .None => false,
+    }
+    if paren { w.write("(") }
+    write_expr(mut w, child)?
+    if paren { w.write(")") }
+}
+
+fn write_expr(mut w: Writer, e: Expr) fails { Error } {
+    match e {
+        .Asterisk => w.write("*"),
+        .Column { table, name } => {
+            match table {
+                .Some(t) => {
+                    write_ident(mut w, t)
+                    w.write(".")
+                    if name == "*" {
+                        w.write("*")
+                    } else {
+                        write_ident(mut w, name)
+                    }
+                },
+                .None => {
+                    if name == "*" {
+                        w.write("*")
+                    } else {
+                        write_ident(mut w, name)
+                    }
+                },
+            }
+        },
+        .Value(v) => write_value(mut w, v),
+        .Binary { left, op, right } => {
+            write_binary_child(mut w, left, op, true)?
+            w.write(" ")
+            w.write(bin_op_text(op))
+            w.write(" ")
+            write_binary_child(mut w, right, op, false)?
+        },
+        .Between { expr, low, high, negated } => {
+            write_expr(mut w, expr)?
+            w.write(if negated { " NOT BETWEEN " } else { " BETWEEN " })
+            write_expr(mut w, low)?
+            w.write(" AND ")
+            write_expr(mut w, high)?
+        },
+        .InList { expr, values, negated } => {
+            if values.len() == 0 {
+                // Rust renders empty IN as 1 = 2, empty NOT IN
+                // as 1 = 1, with both sides bound in build mode.
+                write_value(mut w, .Int(1))
+                w.write(" = ")
+                write_value(mut w, .Int(if negated { 1 } else { 2 }))
+            } else {
+                write_expr(mut w, expr)?
+                w.write(if negated { " NOT IN (" } else { " IN (" })
+                for i in 0..values.len() {
+                    if i > 0 { w.write(", ") }
+                    write_value(mut w, values[i].clone())
+                }
+                w.write(")")
+            }
+        },
+        .InSubquery { expr, query, negated } => {
+            write_expr(mut w, expr)?
+            w.write(if negated { " NOT IN (" } else { " IN (" })
+            write_select(mut w, query)?
+            w.write(")")
+        },
+        .IsNull { expr, negated } => {
+            write_expr(mut w, expr)?
+            w.write(if negated { " IS NOT NULL" } else { " IS NULL" })
+        },
+        .Not(inner) => {
+            w.write("NOT ")
+            write_expr(mut w, inner)?
+        },
+        .Func { name, args, distinct } => {
+            let rendered = if name == "IF_NULL" {
+                match w.dialect {
+                    .Postgres => "COALESCE",
+                    _ => "IFNULL",
+                }
+            } else if name == "CHAR_LENGTH" && w.dialect == .Sqlite {
+                "LENGTH"
+            } else {
+                name.clone()
+            }
+            w.write(rendered)
+            w.write("(")
+            if distinct { w.write("DISTINCT ") }
+            for i in 0..args.len() {
+                if i > 0 { w.write(", ") }
+                write_expr(mut w, args[i].clone())?
+            }
+            w.write(")")
+        },
+        .Cast { expr, type_name } => {
+            w.write("CAST(")
+            write_expr(mut w, expr)?
+            w.write(" AS ")
+            w.write(type_name)
+            w.write(")")
+        },
+        .Case { whens, else_ } => {
+            w.write("(CASE")
+            for i in 0..whens.len() {
+                w.write(" WHEN (")
+                write_cond(mut w, whens[i].condition.clone())?
+                w.write(") THEN ")
+                write_expr(mut w, whens[i].result.clone())?
+            }
+            match else_ {
+                .Some(result) => {
+                    w.write(" ELSE ")
+                    write_expr(mut w, result)?
+                },
+                .None => {},
+            }
+            w.write(" END)")
+        },
+        .Exists(query) => {
+            w.write("EXISTS(")
+            write_select(mut w, query)?
+            w.write(")")
+        },
+        .Subquery(query) => {
+            w.write("(")
+            write_select(mut w, query)?
+            w.write(")")
+        },
+    }
+}
+
+fn write_cond(mut w: Writer, c: Cond) fails { Error } {
+    if c.negated {
+        w.write("NOT ")
+    }
+    for i in 0..c.items.len() {
+        if i > 0 {
+            w.write(if c.any { " OR " } else { " AND " })
+        }
+        match c.items[i].clone() {
+            .Expr(e) => {
+                // Rust parenthesizes BETWEEN inside a multi-item
+                // AND/OR chain, and an OR expression inside an
+                // AND chain (and vice versa).
+                let paren = match e.clone() {
+                    .Between { expr, low, high, negated } => c.items.len() > 1,
+                    .Binary { left, op, right } => {
+                        (op == .Or && !c.any) || (op == .And && c.any)
+                    },
+                    _ => false,
+                }
+                if paren { w.write("(") }
+                write_expr(mut w, e)?
+                if paren { w.write(")") }
+            },
+            .Nested(inner) => {
+                let paren = inner.any != c.any && inner.items.len() > 1
+                if paren { w.write("(") }
+                write_cond(mut w, inner)?
+                if paren { w.write(")") }
+            },
+        }
+    }
+}
+
+fn write_table_ref(mut w: Writer, t: TableRef) fails { Error } {
+    match t {
+        .Table { parts, alias } => {
+            write_parts(mut w, parts)
+            match alias {
+                .Some(a) => {
+                    w.write(" AS ")
+                    write_ident(mut w, a)
+                },
+                .None => {},
+            }
+        },
+        .Subquery { query, alias } => {
+            w.write("(")
+            write_select(mut w, query)?
+            w.write(") AS ")
+            write_ident(mut w, alias)
+        },
+    }
+}
+
+fn join_text(kind: JoinType) -> str {
+    match kind {
+        .InnerJoin => "INNER JOIN",
+        .LeftJoin => "LEFT JOIN",
+        .RightJoin => "RIGHT JOIN",
+        .FullOuterJoin => "FULL OUTER JOIN",
+        .CrossJoin => "CROSS JOIN",
+    }
+}
+
+fn write_order_by(mut w: Writer, orders: Vec<OrderExpr>) fails { Error } {
+    if orders.len() == 0 {
+        return
+    }
+    w.write(" ORDER BY ")
+    for i in 0..orders.len() {
+        if i > 0 { w.write(", ") }
+        let o = orders[i].clone()
+        match o.nulls {
+            .Some(nulls) => {
+                if w.dialect == .MySql {
+                    // MySQL emulation, like Rust: an IS NULL key
+                    // first. NULLS LAST + DESC -> IS NULL ASC;
+                    // NULLS FIRST + ASC -> IS NULL DESC.
+                    write_expr(mut w, o.expr)?
+                    let is_null_order = match (nulls, o.order) {
+                        (.Last, .Desc) => "ASC",
+                        (.Last, .Asc) => "DESC",
+                        (.First, .Asc) => "DESC",
+                        (.First, .Desc) => "ASC",
+                    }
+                    w.write(" IS NULL ")
+                    w.write(is_null_order)
+                    w.write(", ")
+                    write_expr(mut w, o.expr)?
+                    w.write(match o.order { .Asc => " ASC", .Desc => " DESC" })
+                } else {
+                    write_expr(mut w, o.expr)?
+                    w.write(match o.order { .Asc => " ASC", .Desc => " DESC" })
+                    w.write(match nulls { .First => " NULLS FIRST", .Last => " NULLS LAST" })
+                }
+            },
+            .None => {
+                write_expr(mut w, o.expr)?
+                w.write(match o.order { .Asc => " ASC", .Desc => " DESC" })
+            },
+        }
+    }
+}
+
+fn write_limit_offset(mut w: Writer, limit: Option<u64>, offset: Option<u64>) {
+    match limit {
+        .Some(n) => {
+            w.write(" LIMIT ")
+            write_value(mut w, .UInt(n))
+        },
+        .None => {},
+    }
+    match offset {
+        .Some(n) => {
+            w.write(" OFFSET ")
+            write_value(mut w, .UInt(n))
+        },
+        .None => {},
+    }
+}
+
+fn write_returning(mut w: Writer, returning: Returning) {
+    if w.dialect == .MySql {
+        // Rust silently drops RETURNING on MySQL.
+        return
+    }
+    match returning {
+        .None => {},
+        .All => w.write(" RETURNING *"),
+        .Columns(cols) => {
+            w.write(" RETURNING ")
+            for i in 0..cols.len() {
+                if i > 0 { w.write(", ") }
+                write_ident(mut w, cols[i].clone())
+            }
+        },
+    }
+}
+
+fn write_select(mut w: Writer, q: Select) fails { Error } {
+    if q.ctes.len() > 0 {
+        w.write("WITH ")
+        if q.recursive {
+            w.write("RECURSIVE ")
+        }
+        for i in 0..q.ctes.len() {
+            if i > 0 { w.write(", ") }
+            write_ident(mut w, q.ctes[i].name.clone())
+            if q.ctes[i].columns.len() > 0 {
+                w.write(" (")
+                for j in 0..q.ctes[i].columns.len() {
+                    if j > 0 { w.write(", ") }
+                    write_ident(mut w, q.ctes[i].columns[j].clone())
+                }
+                w.write(")")
+            }
+            w.write(" AS (")
+            write_select(mut w, q.ctes[i].query.clone())?
+            w.write(")")
+        }
+        w.write(" ")
+    }
+    w.write("SELECT ")
+    if q.distinct_on.len() > 0 {
+        if w.dialect == .Postgres {
+            w.write("DISTINCT ON (")
+            for i in 0..q.distinct_on.len() {
+                if i > 0 { w.write(", ") }
+                write_ident(mut w, q.distinct_on[i].clone())
+            }
+            w.write(") ")
+        } else {
+            // Rust drops DISTINCT ON on MySQL/SQLite and leaves
+            // the extra space: "SELECT  col".
+            w.write(" ")
+        }
+    } else if q.distinct {
+        w.write("DISTINCT ")
+    }
+    for i in 0..q.selects.len() {
+        if i > 0 { w.write(", ") }
+        write_expr(mut w, q.selects[i].expr.clone())?
+        match q.selects[i].alias.clone() {
+            .Some(a) => {
+                w.write(" AS ")
+                write_ident(mut w, a)
+            },
+            .None => {},
+        }
+    }
+    if q.from.len() > 0 {
+        w.write(" FROM ")
+        for i in 0..q.from.len() {
+            if i > 0 { w.write(", ") }
+            write_table_ref(mut w, q.from[i].clone())?
+        }
+    }
+    for i in 0..q.joins.len() {
+        let join = q.joins[i].clone()
+        if join.kind == .FullOuterJoin && w.dialect == .MySql {
+            fail .Unsupported("Mysql does not support FULL OUTER JOIN")
+        }
+        w.write(" ")
+        w.write(join_text(join.kind))
+        w.write(" ")
+        write_table_ref(mut w, join.table)?
+        match join.on.clone() {
+            .Some(on) => {
+                w.write(" ON ")
+                write_cond(mut w, on)?
+            },
+            .None => {},
+        }
+    }
+    match q.where_.clone() {
+        .Some(c) => {
+            w.write(" WHERE ")
+            write_cond(mut w, c)?
+        },
+        .None => {},
+    }
+    if q.group_by.len() > 0 {
+        w.write(" GROUP BY ")
+        for i in 0..q.group_by.len() {
+            if i > 0 { w.write(", ") }
+            write_expr(mut w, q.group_by[i].clone())?
+        }
+    }
+    match q.having.clone() {
+        .Some(c) => {
+            w.write(" HAVING ")
+            write_cond(mut w, c)?
+        },
+        .None => {},
+    }
+    for i in 0..q.unions.len() {
+        let union = q.unions[i].clone()
+        w.write(match union.kind {
+            .Distinct => " UNION ",
+            .All => " UNION ALL ",
+            .Intersect => " INTERSECT ",
+            .Except => " EXCEPT ",
+        })
+        if w.dialect == .Sqlite {
+            write_select(mut w, union.query)?
+        } else {
+            w.write("(")
+            write_select(mut w, union.query)?
+            w.write(")")
+        }
+    }
+    write_order_by(mut w, q.order_by)?
+    write_limit_offset(mut w, q.limit, q.offset)
+    match q.lock {
+        .Some(kind) => {
+            if w.dialect == .Sqlite {
+                // Rust drops the lock on SQLite, trailing space
+                // included.
+                w.write(" ")
+            } else {
+                w.write(match kind {
+                    .Update => " FOR UPDATE",
+                    .Share => " FOR SHARE",
+                })
+            }
+        },
+        .None => {},
+    }
+}
+
+fn write_on_conflict(mut w: Writer, conflict: OnConflict) fails { Error } {
+    if w.dialect == .MySql {
+        if conflict.do_nothing {
+            w.write(" ON DUPLICATE KEY IGNORE")
+            return
+        }
+        w.write(" ON DUPLICATE KEY UPDATE ")
+        let first = true
+        for i in 0..conflict.update_columns.len() {
+            if !first { w.write(", ") }
+            first = false
+            write_ident(mut w, conflict.update_columns[i].clone())
+            w.write(" = VALUES(")
+            write_ident(mut w, conflict.update_columns[i].clone())
+            w.write(")")
+        }
+        for i in 0..conflict.update_values.len() {
+            if !first { w.write(", ") }
+            first = false
+            write_ident(mut w, conflict.update_values[i].column.clone())
+            w.write(" = ")
+            write_expr(mut w, conflict.update_values[i].expr.clone())?
+        }
+        return
+    }
+    w.write(" ON CONFLICT (")
+    for i in 0..conflict.columns.len() {
+        if i > 0 { w.write(", ") }
+        write_ident(mut w, conflict.columns[i].clone())
+    }
+    w.write(")")
+    match conflict.target_where.clone() {
+        .Some(c) => {
+            w.write(" WHERE ")
+            write_cond(mut w, c)?
+        },
+        .None => {},
+    }
+    if conflict.do_nothing {
+        w.write(" DO NOTHING")
+        return
+    }
+    w.write(" DO UPDATE SET ")
+    let first = true
+    for i in 0..conflict.update_columns.len() {
+        if !first { w.write(", ") }
+        first = false
+        write_ident(mut w, conflict.update_columns[i].clone())
+        w.write(" = ")
+        write_ident(mut w, "excluded")
+        w.write(".")
+        write_ident(mut w, conflict.update_columns[i].clone())
+    }
+    for i in 0..conflict.update_values.len() {
+        if !first { w.write(", ") }
+        first = false
+        write_ident(mut w, conflict.update_values[i].column.clone())
+        w.write(" = ")
+        write_expr(mut w, conflict.update_values[i].expr.clone())?
+    }
+    match conflict.action_where.clone() {
+        .Some(c) => {
+            w.write(" WHERE ")
+            write_cond(mut w, c)?
+        },
+        .None => {},
+    }
+}
+
+fn write_insert(mut w: Writer, q: Insert) fails { Error } {
+    w.write("INSERT INTO ")
+    write_parts(mut w, q.table)
+    w.write(" (")
+    for i in 0..q.columns.len() {
+        if i > 0 { w.write(", ") }
+        write_ident(mut w, q.columns[i].clone())
+    }
+    w.write(")")
+    match q.select.clone() {
+        .Some(query) => {
+            w.write(" ")
+            write_select(mut w, query)?
+        },
+        .None => {
+            if q.rows.len() > 0 {
+                w.write(" VALUES ")
+                for i in 0..q.rows.len() {
+                    if i > 0 { w.write(", ") }
+                    w.write("(")
+                    for j in 0..q.rows[i].len() {
+                        if j > 0 { w.write(", ") }
+                        write_expr(mut w, q.rows[i][j].clone())?
+                    }
+                    w.write(")")
+                }
+            }
+        },
+    }
+    match q.on_conflict.clone() {
+        .Some(conflict) => write_on_conflict(mut w, conflict)?,
+        .None => {},
+    }
+    write_returning(mut w, q.returning)
+}
+
+fn write_assignments(
+    mut w: Writer,
+    values: Vec<Assignment>,
+    qualify_table: Option<str>,
+) fails { Error } {
+    for i in 0..values.len() {
+        if i > 0 { w.write(", ") }
+        match qualify_table {
+            .Some(t) => {
+                write_ident(mut w, t)
+                w.write(".")
+            },
+            .None => {},
+        }
+        write_ident(mut w, values[i].column.clone())
+        w.write(" = ")
+        write_expr(mut w, values[i].expr.clone())?
+    }
+}
+
+fn write_update(mut w: Writer, q: Update) fails { Error } {
+    w.write("UPDATE ")
+    write_parts(mut w, q.table)
+    if w.dialect == .MySql && q.from.len() > 0 {
+        // Rust MySQL form: UPDATE t JOIN u ON <where> SET t.a = ...
+        for i in 0..q.from.len() {
+            w.write(" JOIN ")
+            write_table_ref(mut w, q.from[i].clone())?
+        }
+        match q.where_.clone() {
+            .Some(c) => {
+                w.write(" ON ")
+                write_cond(mut w, c)?
+            },
+            .None => {},
+        }
+        w.write(" SET ")
+        let table_name: Option<str> = if q.table.len() > 0 { .Some(q.table[q.table.len() - 1].clone()) } else { .None }
+        write_assignments(mut w, q.values, table_name)?
+    } else {
+        w.write(" SET ")
+        write_assignments(mut w, q.values, .None)?
+        if q.from.len() > 0 {
+            w.write(" FROM ")
+            for i in 0..q.from.len() {
+                if i > 0 { w.write(", ") }
+                write_table_ref(mut w, q.from[i].clone())?
+            }
+        }
+        match q.where_.clone() {
+            .Some(c) => {
+                w.write(" WHERE ")
+                write_cond(mut w, c)?
+            },
+            .None => {},
+        }
+    }
+    write_order_by(mut w, q.order_by)?
+    write_limit_offset(mut w, q.limit, .None)
+    write_returning(mut w, q.returning)
+}
+
+fn write_delete(mut w: Writer, q: Delete) fails { Error } {
+    w.write("DELETE FROM ")
+    write_parts(mut w, q.table)
+    match q.where_.clone() {
+        .Some(c) => {
+            w.write(" WHERE ")
+            write_cond(mut w, c)?
+        },
+        .None => {},
+    }
+    write_order_by(mut w, q.order_by)?
+    write_limit_offset(mut w, q.limit, .None)
+    write_returning(mut w, q.returning)
+}
+
+// ----------------------------------------------------------------
+// build / to_string, mirroring Rust
+// ----------------------------------------------------------------
+
+/// Build SQL with placeholders plus bound values in order,
+/// mirroring Rust `build(PostgresQueryBuilder)` and friends.
+pub fn Select.build(q: Select, dialect: Dialect) -> Built fails { Error } {
+    let w = Writer { dialect: dialect, inline: false }
+    write_select(mut w, q)?
+    Built { sql: w.sql.clone(), values: w.values.clone() }
+}
+
+/// Inline-values SQL, mirroring Rust `to_string(...)`.
+/// Prefer `build` for user-supplied values.
+pub fn Select.to_string(q: Select, dialect: Dialect) -> str fails { Error } {
+    let w = Writer { dialect: dialect, inline: true }
+    write_select(mut w, q)?
+    w.sql.clone()
+}
+
+/// Build SQL with placeholders plus bound values in order.
+pub fn Insert.build(q: Insert, dialect: Dialect) -> Built fails { Error } {
+    let w = Writer { dialect: dialect, inline: false }
+    write_insert(mut w, q)?
+    Built { sql: w.sql.clone(), values: w.values.clone() }
+}
+
+/// Inline-values SQL. Prefer `build` for user-supplied values.
+pub fn Insert.to_string(q: Insert, dialect: Dialect) -> str fails { Error } {
+    let w = Writer { dialect: dialect, inline: true }
+    write_insert(mut w, q)?
+    w.sql.clone()
+}
+
+/// Build SQL with placeholders plus bound values in order.
+pub fn Update.build(q: Update, dialect: Dialect) -> Built fails { Error } {
+    let w = Writer { dialect: dialect, inline: false }
+    write_update(mut w, q)?
+    Built { sql: w.sql.clone(), values: w.values.clone() }
+}
+
+/// Inline-values SQL. Prefer `build` for user-supplied values.
+pub fn Update.to_string(q: Update, dialect: Dialect) -> str fails { Error } {
+    let w = Writer { dialect: dialect, inline: true }
+    write_update(mut w, q)?
+    w.sql.clone()
+}
+
+/// Build SQL with placeholders plus bound values in order.
+pub fn Delete.build(q: Delete, dialect: Dialect) -> Built fails { Error } {
+    let w = Writer { dialect: dialect, inline: false }
+    write_delete(mut w, q)?
+    Built { sql: w.sql.clone(), values: w.values.clone() }
+}
+
+/// Inline-values SQL. Prefer `build` for user-supplied values.
+pub fn Delete.to_string(q: Delete, dialect: Dialect) -> str fails { Error } {
+    let w = Writer { dialect: dialect, inline: true }
+    write_delete(mut w, q)?
+    w.sql.clone()
+}
