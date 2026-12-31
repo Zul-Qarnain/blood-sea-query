@@ -1,5 +1,7 @@
 # sea_query for Blood
 
+[![BloodPkg](https://bloodpkg.org/badge/zul-qarnain/blood-sea-query.svg)](https://bloodpkg.org/pkg/zul-qarnain/blood-sea-query/)
+
 A dynamic SQL query builder for Blood, ported from the Rust
 crate [`sea-query`](https://crates.io/crates/sea-query)
 1.0.2 (SeaQL). Build SELECT / INSERT / UPDATE / DELETE
